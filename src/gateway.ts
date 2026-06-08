@@ -1,0 +1,97 @@
+import { createGatewayCore } from './core'
+import { openAIProtocol } from './protocols/openai'
+import type {
+  CreateGatewayOptions,
+  Gateway,
+  GatewayFetchInput,
+  GatewayProtocol,
+  GatewayProtocolInput,
+  HttpMethod,
+  RegisteredGatewayRoute,
+} from './types'
+import { GatewayConfigurationError as ConfigurationError } from './types'
+
+const defaultRequestOrigin = 'http://gateway.local'
+
+export function createGateway(options: CreateGatewayOptions): Gateway {
+  if (!options.protocols.length) {
+    throw new ConfigurationError('At least one protocol must be explicitly declared')
+  }
+
+  const core = createGatewayCore(options.model)
+  const routes = normalizeProtocols(options.protocols).flatMap((protocol) => {
+    return protocol.routes({ core }).map((route) => ({
+      ...route,
+      protocol: protocol.name,
+    }))
+  })
+
+  assertUniqueRoutes(routes)
+
+  return {
+    routes,
+    fetch(input, init) {
+      const request = toRequest(input, init)
+      const route = matchRoute(routes, request)
+
+      if (!route) {
+        return Promise.resolve(jsonResponse({ error: 'Not found' }, 404))
+      }
+
+      return route.handle(request)
+    },
+  }
+}
+
+function normalizeProtocols(protocols: GatewayProtocolInput[]): GatewayProtocol[] {
+  return protocols.map((protocol) => {
+    if (protocol === 'openai') {
+      return openAIProtocol()
+    }
+
+    if (typeof protocol === 'string') {
+      throw new ConfigurationError(`Unsupported protocol: ${protocol}`)
+    }
+
+    return protocol
+  })
+}
+
+function assertUniqueRoutes(routes: RegisteredGatewayRoute[]): void {
+  const seen = new Set<string>()
+  for (const route of routes) {
+    const key = routeKey(route.method, route.path)
+    if (seen.has(key)) {
+      throw new ConfigurationError(`Duplicate protocol route registered: ${key}`)
+    }
+    seen.add(key)
+  }
+}
+
+function matchRoute(routes: readonly RegisteredGatewayRoute[], request: Request): RegisteredGatewayRoute | undefined {
+  const url = new URL(request.url)
+  const method = request.method.toUpperCase() as HttpMethod
+  return routes.find((route) => route.method === method && route.path === url.pathname)
+}
+
+function toRequest(input: GatewayFetchInput, init?: RequestInit): Request {
+  if (input instanceof Request) {
+    return init ? new Request(input, init) : input
+  }
+
+  const url = input instanceof URL ? input : new URL(String(input), defaultRequestOrigin)
+  return new Request(url, init)
+}
+
+function routeKey(method: string, path: string): string {
+  return `${method.toUpperCase()} ${path}`
+}
+
+function jsonResponse(body: unknown, status: number): Response {
+  return Response.json(body, {
+    status,
+    headers: {
+      'cache-control': 'no-store',
+    },
+  })
+}
