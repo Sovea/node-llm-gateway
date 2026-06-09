@@ -51,6 +51,7 @@ export interface GatewayCore {
 }
 
 export interface GatewayModel {
+  readonly capabilities?: GatewayModelCapabilities
   completeChat(request: GatewayChatRequest): Promise<GatewayChatResult>
   streamChat?(request: GatewayChatRequest): AsyncIterable<GatewayChatStreamEvent>
 }
@@ -64,13 +65,60 @@ export interface ModelRegistry {
 export interface ModelInfo {
   id: string
   aliases?: readonly string[]
+  capabilities?: GatewayModelCapabilities
+}
+
+export type GatewayInputModality = 'text' | 'image' | 'audio' | 'video'
+export type GatewayOutputModality = 'text'
+export type GatewayModelFeature = 'streaming' | 'tool_calls' | 'structured_outputs'
+
+export interface GatewayModelCapabilities {
+  inputModalities: readonly GatewayInputModality[]
+  outputModalities: readonly GatewayOutputModality[]
+  features: readonly GatewayModelFeature[]
 }
 
 export type GatewayMessageRole = 'system' | 'developer' | 'user' | 'assistant' | 'tool'
 
+export type GatewayContentPart =
+  | {
+    type: 'text'
+    text: string
+    raw?: unknown
+  }
+  | {
+    type: 'image'
+    image: {
+      url?: string
+      data?: string
+      mimeType?: string
+      detail?: string
+    }
+    raw?: unknown
+  }
+  | {
+    type: 'audio'
+    audio: {
+      url?: string
+      data?: string
+      format?: string
+      mimeType?: string
+    }
+    raw?: unknown
+  }
+  | {
+    type: 'video'
+    video: {
+      url?: string
+      data?: string
+      mimeType?: string
+    }
+    raw?: unknown
+  }
+
 export interface GatewayChatMessage {
   role: GatewayMessageRole
-  content?: unknown
+  content?: string | readonly GatewayContentPart[] | null
   name?: string
   toolCallId?: string
   toolCalls?: GatewayToolCall[]

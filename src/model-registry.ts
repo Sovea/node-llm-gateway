@@ -30,7 +30,11 @@ export interface CreateModelRegistryOptions {
   llamaOptions?: LlamaOptions
 }
 
-export interface ModelRegistryModelConfig {
+export type ModelRegistryModelConfig =
+  | NodeLlamaCppModelRegistryConfig
+  | ModelRegistryModelFactoryConfig
+
+export interface NodeLlamaCppModelRegistryConfig {
   id: string
   source: string
   aliases?: readonly string[]
@@ -40,10 +44,22 @@ export interface ModelRegistryModelConfig {
   chatSessionOptions?: Omit<LlamaChatSessionOptions, 'contextSequence'>
 }
 
+export interface ModelRegistryModelFactoryConfig {
+  kind: 'model-factory'
+  info: ModelInfo
+  preload?: boolean
+  load(): GatewayModel | LoadedRegistryModel | Promise<GatewayModel | LoadedRegistryModel>
+}
+
+export interface LoadedRegistryModel {
+  model: GatewayModel
+  resources?: readonly unknown[]
+}
+
 interface PreparedModelRecord {
   readonly info: ModelInfo
-  readonly definition: ModelRegistryModelConfig
-  readonly modelPath: string
+  readonly preload: boolean
+  readonly load: () => Promise<LoadedModel>
   loaded?: LoadedModel
   loadPromise?: Promise<LoadedModel>
 }
@@ -51,6 +67,14 @@ interface PreparedModelRecord {
 interface LoadedModel {
   readonly model: GatewayModel
   readonly resources: readonly unknown[]
+}
+
+export function nodeLlamaCppModel(options: NodeLlamaCppModelRegistryConfig): NodeLlamaCppModelRegistryConfig {
+  return options
+}
+
+export function modelRegistryEntry(options: ModelRegistryModelFactoryConfig): ModelRegistryModelFactoryConfig {
+  return options
 }
 
 export async function resolveModelFile(options: ResolveModelFileOptions): Promise<string> {
@@ -69,23 +93,14 @@ export async function createModelRegistry(options: CreateModelRegistryOptions): 
   const records: PreparedModelRecord[] = []
 
   for (const definition of definitions) {
-    records.push({
-      info: {
-        id: definition.id,
-        ...(definition.aliases ? { aliases: definition.aliases } : {}),
-      },
-      definition,
-      modelPath: await resolveModelFile({
-        ...options.resolve,
-        ...definition.resolve,
-        source: definition.source,
-        cacheDir: options.cacheDir,
-      }),
-    })
+    records.push(await prepareModelRecord(definition, options))
   }
 
-  const registry = new NodeLlamaCppModelRegistry(records, options.llamaOptions)
+  const registry = new DefaultModelRegistry(records)
   await registry.preload(options.preload)
+  await registry.preload(records
+    .filter((record) => record.preload)
+    .map((record) => record.info.id))
   return registry
 }
 
@@ -96,16 +111,121 @@ function normalizeModelDefinitions(models: readonly ModelRegistryModelConfig[]):
 
   const seen = new Map<string, string>()
   for (const definition of models) {
-    assertModelKey(definition.id, 'model id')
-    addModelKey(seen, definition.id, definition.id)
+    const info = getModelInfo(definition)
+    assertModelKey(info.id, 'model id')
+    addModelKey(seen, info.id, info.id)
 
-    for (const alias of definition.aliases ?? []) {
-      assertModelKey(alias, `alias for model ${definition.id}`)
-      addModelKey(seen, alias, definition.id)
+    for (const alias of info.aliases ?? []) {
+      assertModelKey(alias, `alias for model ${info.id}`)
+      addModelKey(seen, alias, info.id)
     }
   }
 
   return models
+}
+
+async function prepareModelRecord(
+  definition: ModelRegistryModelConfig,
+  options: CreateModelRegistryOptions,
+): Promise<PreparedModelRecord> {
+  if (isModelFactoryConfig(definition)) {
+    return {
+      info: definition.info,
+      preload: definition.preload === true,
+      load: async () => normalizeLoadedModel(await definition.load()),
+    }
+  }
+
+  const modelPath = await resolveModelFile({
+    ...options.resolve,
+    ...definition.resolve,
+    source: definition.source,
+    cacheDir: options.cacheDir,
+  })
+
+  return {
+    info: {
+      id: definition.id,
+      ...(definition.aliases ? { aliases: definition.aliases } : {}),
+    },
+    preload: false,
+    load: () => createLoadedNodeLlamaCppModel(definition, modelPath, options.llamaOptions),
+  }
+}
+
+async function createLoadedNodeLlamaCppModel(
+  definition: NodeLlamaCppModelRegistryConfig,
+  modelPath: string,
+  llamaOptions: LlamaOptions | undefined,
+): Promise<LoadedModel> {
+  const resources: unknown[] = []
+
+  try {
+    const { getLlama, LlamaChatSession } = await import('node-llama-cpp')
+    const llama = await getLlama(llamaOptions)
+    const llamaModel = await llama.loadModel({
+      ...definition.modelOptions,
+      modelPath,
+    })
+    resources.push(llamaModel)
+
+    const context = await llamaModel.createContext(definition.contextOptions)
+    resources.push(context)
+
+    const contextSequence = context.getSequence()
+    resources.push(contextSequence)
+
+    const session = new LlamaChatSession({
+      ...definition.chatSessionOptions,
+      contextSequence,
+    })
+    resources.push(session)
+
+    return {
+      model: serializeGatewayModel(createNodeLlamaCppModel({ session })),
+      resources,
+    }
+  } catch (error) {
+    await disposeResourcesIgnoringErrors(resources)
+    throw error
+  }
+}
+
+function normalizeLoadedModel(value: GatewayModel | LoadedRegistryModel): LoadedModel {
+  if (isLoadedRegistryModel(value)) {
+    return {
+      model: value.model,
+      resources: value.resources ?? [],
+    }
+  }
+
+  return {
+    model: value,
+    resources: [],
+  }
+}
+
+function isLoadedRegistryModel(value: GatewayModel | LoadedRegistryModel): value is LoadedRegistryModel {
+  return typeof value === 'object'
+    && value !== null
+    && 'model' in value
+    && typeof value.model === 'object'
+    && value.model !== null
+}
+
+function getModelInfo(definition: ModelRegistryModelConfig): ModelInfo {
+  if (isModelFactoryConfig(definition)) {
+    return definition.info
+  }
+
+  return {
+    id: definition.id,
+    ...(definition.aliases ? { aliases: definition.aliases } : {}),
+  }
+}
+
+function isModelFactoryConfig(definition: ModelRegistryModelConfig): definition is ModelRegistryModelFactoryConfig {
+  return 'kind' in definition && definition.kind === 'model-factory'
 }
 
 function assertModelKey(value: string, label: string): void {
@@ -123,11 +243,11 @@ function addModelKey(seen: Map<string, string>, key: string, modelId: string): v
   seen.set(key, modelId)
 }
 
-class NodeLlamaCppModelRegistry implements ModelRegistry {
+class DefaultModelRegistry implements ModelRegistry {
   private readonly records = new Map<string, PreparedModelRecord>()
   private readonly lookup = new Map<string, PreparedModelRecord>()
 
-  constructor(records: readonly PreparedModelRecord[], private readonly llamaOptions?: LlamaOptions) {
+  constructor(records: readonly PreparedModelRecord[]) {
     for (const record of records) {
       this.records.set(record.info.id, record)
       this.lookup.set(record.info.id, record)
@@ -178,7 +298,7 @@ class NodeLlamaCppModelRegistry implements ModelRegistry {
       return Promise.resolve(record.loaded)
     }
 
-    record.loadPromise ??= this.createLoadedModel(record).then((loaded) => {
+    record.loadPromise ??= record.load().then((loaded) => {
       record.loaded = loaded
       return loaded
     }, (error: unknown) => {
@@ -188,46 +308,13 @@ class NodeLlamaCppModelRegistry implements ModelRegistry {
 
     return record.loadPromise
   }
-
-  private async createLoadedModel(record: PreparedModelRecord): Promise<LoadedModel> {
-    const resources: unknown[] = []
-
-    try {
-      const { getLlama, LlamaChatSession } = await import('node-llama-cpp')
-      const llama = await getLlama(this.llamaOptions)
-      const llamaModel = await llama.loadModel({
-        ...record.definition.modelOptions,
-        modelPath: record.modelPath,
-      })
-      resources.push(llamaModel)
-
-      const context = await llamaModel.createContext(record.definition.contextOptions)
-      resources.push(context)
-
-      const contextSequence = context.getSequence()
-      resources.push(contextSequence)
-
-      const session = new LlamaChatSession({
-        ...record.definition.chatSessionOptions,
-        contextSequence,
-      })
-      resources.push(session)
-
-      return {
-        model: serializeGatewayModel(createNodeLlamaCppModel({ session })),
-        resources,
-      }
-    } catch (error) {
-      await disposeResourcesIgnoringErrors(resources)
-      throw error
-    }
-  }
 }
 
 function serializeGatewayModel(model: GatewayModel): GatewayModel {
   const mutex = new AsyncMutex()
 
   return {
+    ...(model.capabilities ? { capabilities: model.capabilities } : {}),
     completeChat(request) {
       return mutex.run(() => model.completeChat(request))
     },

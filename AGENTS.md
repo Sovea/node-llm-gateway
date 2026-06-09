@@ -4,7 +4,9 @@ This file records the current project-level technical design consensus for `node
 
 ## Project Positioning
 
-`node-llama-cpp-gateway` is an npm package for local model access. It exposes `node-llama-cpp` model capabilities through compatibility protocols such as OpenAI-compatible APIs and Anthropic-compatible APIs, either through in-memory fetch mode or through an optional localhost HTTP server.
+`node-llama-cpp-gateway` is an npm package for local model access. It exposes local backend model capabilities through compatibility protocols such as OpenAI-compatible APIs and Anthropic-compatible APIs, either through in-memory fetch mode or through an optional localhost HTTP server.
+
+The initial backend is `node-llama-cpp`. The accepted direction is to also support `llama.cpp` through a `llama-server` backend so the project can reach llama.cpp capabilities that may not yet be exposed by `node-llama-cpp`, including multimodal inputs when supported by the selected `llama-server` build and model.
 
 The primary mental model should remain simple for both direct in-process usage and localhost server usage:
 
@@ -37,7 +39,7 @@ Use internal layering, but do not expose that complexity to ordinary npm users.
 The currently accepted layers are:
 
 - `core`: Owns unified model invocation semantics, including request normalization, generation, streaming, cancellation, and core error types.
-- `adapters`: Owns concrete model bindings such as `node-llama-cpp` session integration. Adapters translate unified gateway requests into model-library calls, but must not leak protocol-specific HTTP details into the model binding.
+- `adapters`: Owns concrete model bindings such as `node-llama-cpp` session integration and `llama-server` process/client integration. Adapters translate unified gateway requests into backend calls, but must not leak protocol-specific HTTP details into the gateway core.
 - `protocols`: Owns external protocol compatibility, including route shape, request parsing, response serialization, stream framing, protocol-specific errors, and model/capability mapping. Protocol implementations must be reusable by both in-memory fetch mode and localhost HTTP server mode.
 - `in-memory fetch`: Owns direct in-process `fetch`-style invocation for Node/Electron callers. It must not start a localhost server, must not use Hono, and must still use the same OpenAI/Anthropic/etc. protocol implementations.
 - `server`: Owns the optional localhost HTTP binding, including Hono integration, middleware, CORS, logging, and port listening.
@@ -46,9 +48,117 @@ Design boundaries:
 
 - The gateway core should not depend on Hono.
 - The gateway core should not know OpenAI, Anthropic, or other protocol-specific details.
-- The concrete `node-llama-cpp` dependency should be isolated in the adapter layer, not in protocol handlers or Hono bindings.
+- Concrete backend dependencies and process details, including `node-llama-cpp` imports and `llama-server` subprocess management, should be isolated in adapter/registry code, not in protocol handlers or Hono bindings.
 - The protocol layer should convert external protocol schemas into unified internal requests, then convert internal results back into protocol responses.
 - Hono should remain a localhost HTTP server implementation detail, not the core gateway abstraction and not the in-memory fetch implementation.
+
+## Backend Strategy
+
+The project should preserve a simple public facade while allowing multiple backend implementations behind `ModelRegistry`.
+
+Accepted backend families:
+
+- `node-llama-cpp`: In-process adapter for direct `node-llama-cpp` sessions and model resolution.
+- `llama.cpp server`: Adapter for a `llama-server` HTTP API, in either managed or remote mode.
+- Custom `GatewayModel`: Escape hatch for tests and advanced integrations.
+
+`createGateway` should stay backend-neutral. It owns protocol registration and request dispatch, not backend-specific cache directories, binary paths, ports, or process lifecycle. Backend-specific setup belongs in model registry/model factory APIs.
+
+The registry should evolve toward backend-neutral model declarations or backend factory entries, for example:
+
+```ts
+const registry = await createModelRegistry({
+  models: [
+    nodeLlamaCppModel({
+      id: 'text-local',
+      source: 'hf:user/model:Q4_K_M',
+      cacheDir: './models',
+    }),
+    llamaCppServerModel({
+      id: 'vision-local',
+      binaryPath: 'D:/llama.cpp/llama-server.exe',
+      modelPath: 'D:/models/vision-model.gguf',
+      mmprojPath: 'D:/models/mmproj-vision-model.gguf',
+      args: ['--ctx-size', '8192'],
+    }),
+  ],
+})
+```
+
+The exact public API is not fully frozen, but the generic `createGateway({ modelRegistry, protocols })` shape should remain the main mental model.
+
+## llama.cpp Server Backend
+
+The `llama.cpp` backend should use `llama-server` as a backend implementation detail. It should support two modes:
+
+- `managed`: The user provides a `llama-server` executable path and model parameters. The gateway package starts, probes, uses, and stops the subprocess.
+- `remote`: The user provides a `baseUrl` for an already-running `llama-server` or compatible service. This is an advanced escape hatch and should not be the primary ordinary-user path.
+
+The project should not vendor, download, compile, or update `llama.cpp` or `llama-server` binaries in the first pass. The user or outer application owns installation and binary selection. The gateway owns lifecycle management only after an explicit `binaryPath` is provided.
+
+Managed `llama-server` requirements:
+
+- Start processes with `child_process.spawn(binaryPath, args, { shell: false, ... })`; do not accept a single shell command string.
+- Bind to `127.0.0.1` by default.
+- Prefer an automatically selected private port by default.
+- Treat the internal `llama-server` URL as private implementation detail, not the client-facing API.
+- Generate or accept an internal API key when practical, and send it on internal requests.
+- Disable public UI features by default when the selected `llama-server` supports it.
+- Support `cwd`, `env`, extra args, startup timeout, readiness probing, stderr/stdout diagnostics, and clean disposal.
+- Start lazily on first model use by default, while allowing preload to start processes early.
+- Propagate request aborts to internal HTTP requests and generation where possible.
+
+The internal implementation should stay split into clear pieces:
+
+```txt
+LlamaCppServerProcess
+  -> binary path, args, port allocation, spawn, health check, shutdown, logs
+
+LlamaCppServerClient
+  -> /v1/chat/completions calls, SSE parsing, /props or /v1/models probing
+
+LlamaCppServerModel
+  -> GatewayChatRequest mapping, capability checks, GatewayChatResult mapping
+```
+
+Do not make Hono a transparent reverse proxy to `llama-server` by default. Client-visible requests should enter the gateway and pass through protocol parsing, core model routing, capability/error normalization, and then the backend adapter:
+
+```txt
+HTTP client
+  -> gateway Hono server
+  -> protocol handler
+  -> gateway core
+  -> llama.cpp server backend adapter
+  -> private llama-server HTTP API
+```
+
+`gateway.fetch(...)` follows the same protocol/core/backend path. If the selected backend is managed `llama-server`, it may start a private local subprocess and private localhost port; this does not mean `gateway.fetch(...)` itself exposes a public HTTP server.
+
+One managed `llama-server` process per declared model should be the default first implementation. `llama-server` router mode can support multiple models from one server, but should be treated as an advanced shared-backend feature after the single-model managed path is solid. Router mode has more complicated model loading, multimodal `mmproj` layout, resource contention, and debugging behavior, so it should not be the first ordinary-user default.
+
+## Multimodal Request Model
+
+The gateway should represent message content as structured content parts instead of relying on `unknown` or stringified protocol payloads.
+
+Accepted internal direction:
+
+```ts
+type GatewayContentPart =
+  | { type: 'text'; text: string; raw?: unknown }
+  | { type: 'image'; image: { url?: string; data?: string; mimeType?: string; detail?: string }; raw?: unknown }
+  | { type: 'audio'; audio: { url?: string; data?: string; format?: string; mimeType?: string }; raw?: unknown }
+  | { type: 'video'; video: { url?: string; data?: string; mimeType?: string }; raw?: unknown }
+```
+
+Protocol handlers should parse protocol-specific multimodal payloads, such as OpenAI `image_url` and `input_audio`, into these internal parts. Backend adapters should then either map supported parts into the backend's request shape or reject unsupported modalities with a clear protocol-formatted request error.
+
+The `node-llama-cpp` adapter should not silently stringify image/audio/video parts into prompts. Until that backend supports those modalities, it should return an explicit unsupported request error for non-text inputs.
+
+The `llama-server` backend should map supported content parts to the OpenAI-compatible request shape accepted by the selected `llama-server` version, while keeping backend-specific extras such as `chat_template_kwargs` or other llama.cpp options in adapter-level configuration.
+
+Large file loading, media transcoding, authentication for remote media URLs, and local file path resolution should not be implicit default behavior. If needed, expose explicit hooks such as request transforms or media resolvers so outer applications can own those policies.
+
+Model capabilities should be represented explicitly enough to validate requests before generation when practical. Capabilities may be declared by the user or auto-probed from `llama-server` endpoints such as `/props` or `/v1/models` when available. Auto-probing must have a manual fallback because llama.cpp server behavior can vary by version and build.
 
 ## Protocol Registration
 
@@ -161,13 +271,19 @@ Do not emphasize internal constructors such as `createGatewayCore` in the main R
 
 The package must provide a real `node-llama-cpp` registry/adapter path for ordinary usage, not only a generic `GatewayModel` facade. The generic `GatewayModel` interface remains useful for tests, custom backends, and advanced integrations, but `createGateway` should receive a `ModelRegistry`.
 
+The package should also provide a real `llama.cpp` / `llama-server` backend path for users who need capabilities not yet surfaced by `node-llama-cpp`, especially multimodal model inputs. This should be presented as another backend option behind the same gateway facade, not as a separate top-level protocol or a transparent proxy product.
+
 For OpenAI-compatible Chat Completions, the default `node-llama-cpp` adapter behavior should be stateless per request. It should reset session history, map incoming OpenAI `messages` into `node-llama-cpp` `ChatHistoryItem[]`, and use the final user message as the generation prompt when one is present. It should not rely on hidden reuse of the previous `LlamaChatSession` history to simulate conversation continuity.
 
 ## Model Download, Cache, and Registry
 
 Model download and cache support is useful, but it belongs in the model adapter/registry lifecycle, not in protocol handlers and not as a responsibility of the gateway core.
 
-The project should reuse `node-llama-cpp`'s public model resolution and download APIs instead of implementing its own downloader. The accepted baseline is to use `resolveModelFile(...)` for:
+For `node-llama-cpp` models, the project should reuse `node-llama-cpp`'s public model resolution and download APIs instead of implementing its own downloader.
+
+For managed `llama-server` models, the first pass should require explicit local paths such as `binaryPath`, `modelPath`, and optional `mmprojPath`. Do not download, compile, or install `llama.cpp` binaries as part of this package. Reusing model-file download helpers for managed `llama-server` models can be considered later only if it does not blur backend ownership or imply the package maintains llama.cpp distributions.
+
+The accepted `node-llama-cpp` baseline is to use `resolveModelFile(...)` for:
 
 - HTTP(S) model URLs.
 - Hugging Face model URIs such as `hf:<user>/<model>:<quant>`.
@@ -200,7 +316,8 @@ Do not keep a direct single-model gateway entry point. Single-model usage should
 
 Design boundaries:
 
-- `createModelRegistry` owns model source declarations, cache directory handling, download/resolve behavior, model loading, model lookup, and eventual unload/disposal behavior.
+- `createModelRegistry` owns model declarations, backend-specific preparation, model loading/startup, model lookup, and eventual unload/disposal behavior.
+- Cache directory handling and download/resolve behavior are backend-specific. They should not be generalized into `createGateway`.
 - `createGateway` owns protocol registration and request dispatch. It accepts a `modelRegistry`; it should not directly own `cacheDir`.
 - The OpenAI `model` field should select among already declared registry entries. It should not cause arbitrary on-demand downloads from request input.
 - A missing requested model should become a protocol-formatted request error.
@@ -209,7 +326,7 @@ Design boundaries:
 - `node-llama-cpp` imports for download/loading helpers should remain isolated to adapter/registry code so custom `GatewayModel` users are not forced into node-llama-cpp-specific behavior.
 - Per-model concurrency and session safety must be considered before encouraging multi-model server usage; a single mutable `LlamaChatSession` can be unsafe for concurrent requests if reused without coordination.
 
-If a shorter high-level convenience facade is later needed, prefer adding a node-llama-cpp-specific helper such as `createNodeLlamaCppGateway(...)` instead of putting `cacheDir` and download semantics directly into the generic `createGateway(...)` API or restoring `createGateway({ model })`.
+If a shorter high-level convenience facade is later needed, prefer backend-specific helpers such as `createNodeLlamaCppGateway(...)` or `createLlamaCppServerGateway(...)` instead of putting `cacheDir`, binary paths, download semantics, or process lifecycle directly into the generic `createGateway(...)` API or restoring `createGateway({ model })`.
 
 ## MVP Scope
 
@@ -244,15 +361,17 @@ For `node-llama-cpp`, Structured Outputs should use `session.model.llama.createG
 
 ## In-Memory Fetch Mode
 
-In-memory fetch mode is a first-class feature for Node/Electron callers that want direct access to local `node-llama-cpp` model capabilities without a localhost server.
+In-memory fetch mode is a first-class feature for Node/Electron callers that want direct access to local model capabilities without exposing their own localhost HTTP server.
 
 This mode:
 
-- Must not bind a port.
-- Must not create a TCP HTTP server.
+- Must not bind a client-facing gateway port.
+- Must not create a client-facing TCP HTTP server.
 - Must not use Hono internally.
 - Must still use the packaged protocol implementations, such as OpenAI and Anthropic compatibility adapters.
 - Should expose a `fetch`-style interface so callers can reuse protocol-shaped requests and responses without paying localhost server overhead.
+
+For purely in-process backends such as `node-llama-cpp`, `gateway.fetch(...)` should remain fully in-process. For explicitly configured managed HTTP backends such as `llama-server`, `gateway.fetch(...)` may start and call a private local subprocess server as a backend implementation detail. That private backend server must not be confused with the gateway's optional public localhost server binding.
 
 The intended flow is:
 
@@ -261,8 +380,8 @@ Node/Electron caller
   -> gateway.fetch(...)
   -> protocol handler
   -> gateway core
-  -> node-llama-cpp adapter
-  -> node-llama-cpp
+  -> backend adapter
+  -> local backend
 ```
 
 The localhost server flow is separate:
@@ -273,8 +392,8 @@ HTTP client
   -> Hono route binding
   -> protocol handler
   -> gateway core
-  -> node-llama-cpp adapter
-  -> node-llama-cpp
+  -> backend adapter
+  -> local backend
 ```
 
 ## Avoid Over-Engineering

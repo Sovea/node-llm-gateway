@@ -56,6 +56,8 @@ export function createNodeLlamaCppModel(options: NodeLlamaCppModelOptions): Gate
       options.session.resetChatHistory()
     }
 
+    assertTextOnlyRequest(request)
+
     const state: CompletionState = {
       toolCalls: [],
       streamedToolCallIds: new Map(),
@@ -534,6 +536,22 @@ function formatContentPart(part: unknown): string {
   }
 
   return JSON.stringify(part)
+}
+
+function assertTextOnlyRequest(request: GatewayChatRequest): void {
+  for (const message of request.messages) {
+    if (!Array.isArray(message.content)) {
+      continue
+    }
+
+    const unsupportedPart = message.content.find((part) => part.type !== 'text')
+    if (unsupportedPart) {
+      throw new GatewayError(
+        `The node-llama-cpp adapter does not support ${unsupportedPart.type} input`,
+        { status: 400, code: 'unsupported_request' },
+      )
+    }
+  }
 }
 
 function isNodeFunctionCall(item: unknown): item is { type: 'functionCall', name: string, params: unknown } {

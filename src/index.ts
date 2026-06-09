@@ -4,18 +4,24 @@ export { openAIProtocol } from './protocols/openai'
 export { createGatewayApp, serveGateway } from './server/hono'
 export { createGatewayCore } from './core'
 export { createNodeLlamaCppModel } from './adapters/node-llama-cpp'
-export { createModelRegistry, resolveModelFile } from './model-registry'
+export { llamaCppServerModel } from './adapters/llama-cpp-server'
+export { createModelRegistry, modelRegistryEntry, nodeLlamaCppModel, resolveModelFile } from './model-registry'
 export type { NodeLlamaCppModelOptions } from './adapters/node-llama-cpp'
+export type { LlamaCppServerModelOptions } from './adapters/llama-cpp-server'
 export type {
   CreateModelRegistryOptions,
+  LoadedRegistryModel,
   ModelFileResolveOptions,
+  ModelRegistryModelFactoryConfig,
   ModelRegistryModelConfig,
+  NodeLlamaCppModelRegistryConfig,
   ResolveModelFileOptions,
 } from './model-registry'
 export type {
   CreateGatewayAppOptions,
   CreateGatewayOptions,
   Gateway,
+  GatewayContentPart,
   GatewayChatMessage,
   GatewayChatRequest,
   GatewayChatResult,
@@ -24,7 +30,11 @@ export type {
   GatewayFetchInput,
   GatewayFinishReason,
   GatewayFunctionTool,
+  GatewayInputModality,
   GatewayModel,
+  GatewayModelCapabilities,
+  GatewayModelFeature,
+  GatewayOutputModality,
   GatewayProtocol,
   GatewayProtocolInput,
   GatewayProtocolName,

@@ -18,6 +18,59 @@ const nodeLlamaCppMocks = vi.hoisted(() => ({
   sessions: [] as unknown[],
 }))
 
+const childProcessMocks = vi.hoisted(() => {
+  class FakeEmitter {
+    private readonly handlers = new Map<string, Array<(...args: unknown[]) => void>>()
+
+    on(event: string, handler: (...args: unknown[]) => void) {
+      this.handlers.set(event, [...(this.handlers.get(event) ?? []), handler])
+      return this
+    }
+
+    once(event: string, handler: (...args: unknown[]) => void) {
+      const onceHandler = (...args: unknown[]) => {
+        this.off(event, onceHandler)
+        handler(...args)
+      }
+      return this.on(event, onceHandler)
+    }
+
+    off(event: string, handler: (...args: unknown[]) => void) {
+      const handlers = this.handlers.get(event) ?? []
+      this.handlers.set(event, handlers.filter((candidate) => candidate !== handler))
+      return this
+    }
+
+    emit(event: string, ...args: unknown[]) {
+      for (const handler of this.handlers.get(event) ?? []) {
+        handler(...args)
+      }
+    }
+  }
+
+  function createProcess() {
+    const emitter = new FakeEmitter()
+    return {
+      stdout: new FakeEmitter(),
+      stderr: new FakeEmitter(),
+      killed: false,
+      kill: vi.fn(function kill(this: { killed: boolean }) {
+        this.killed = true
+        emitter.emit('exit', 0, null)
+        return true
+      }),
+      on: emitter.on.bind(emitter),
+      once: emitter.once.bind(emitter),
+      emit: emitter.emit.bind(emitter),
+    }
+  }
+
+  return {
+    createProcess,
+    spawn: vi.fn(),
+  }
+})
+
 vi.mock('node-llama-cpp', () => {
   class LlamaChatSession {
     readonly model = {
@@ -72,17 +125,25 @@ vi.mock('node-llama-cpp', () => {
   }
 })
 
+vi.mock('node:child_process', () => ({
+  spawn: childProcessMocks.spawn,
+}))
+
 const {
   createGateway,
   createGatewayApp,
   createModelRegistry,
   createNodeLlamaCppModel,
   GatewayError,
+  llamaCppServerModel,
+  nodeLlamaCppModel,
   resolveModelFile,
   serveGateway,
 } = await import('../src')
 
 beforeEach(() => {
+  vi.unstubAllGlobals()
+  childProcessMocks.spawn.mockReset()
   nodeLlamaCppMocks.activeGenerations = 0
   nodeLlamaCppMocks.contextDisposers = []
   nodeLlamaCppMocks.maxActiveGenerations = 0
@@ -476,6 +537,132 @@ test('returns OpenAI-compatible model_not_found errors before streaming starts',
   })
 })
 
+test('parses OpenAI multimodal content parts into gateway content parts', async () => {
+  let seenRequest: GatewayChatRequest | undefined
+  const gateway = createGateway({
+    protocols: ['openai'],
+    modelRegistry: testModelRegistry({
+      vision: {
+        async completeChat(request) {
+          seenRequest = request
+          return { content: 'seen' }
+        },
+      },
+    }),
+  })
+
+  const response = await gateway.fetch('/v1/chat/completions', jsonRequest({
+    model: 'vision',
+    messages: [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'Describe this' },
+          { type: 'image_url', image_url: { url: 'data:image/png;base64,abc', detail: 'low' } },
+          { type: 'input_audio', input_audio: { data: 'audiobytes', format: 'wav' } },
+        ],
+      },
+    ],
+  }))
+
+  expect(response.status).toBe(200)
+  const content = seenRequest?.messages[0]?.content
+  expect(Array.isArray(content)).toBe(true)
+  expect(content?.[0]).toMatchObject({ type: 'text', text: 'Describe this' })
+  expect(content?.[1]).toMatchObject({
+    type: 'image',
+    image: {
+      url: 'data:image/png;base64,abc',
+      detail: 'low',
+    },
+  })
+  expect(content?.[2]).toMatchObject({
+    type: 'audio',
+    audio: {
+      data: 'audiobytes',
+      format: 'wav',
+    },
+  })
+})
+
+test('rejects malformed OpenAI multimodal content before model invocation', async () => {
+  let invoked = false
+  const gateway = createGateway({
+    protocols: ['openai'],
+    modelRegistry: testModelRegistry({
+      vision: {
+        async completeChat() {
+          invoked = true
+          return { content: 'not called' }
+        },
+      },
+    }),
+  })
+
+  const response = await gateway.fetch('/v1/chat/completions', jsonRequest({
+    model: 'vision',
+    messages: [
+      {
+        role: 'user',
+        content: [
+          { type: 'image_url', image_url: {} },
+        ],
+      },
+    ],
+  }))
+
+  expect(response.status).toBe(400)
+  expect(invoked).toBe(false)
+  const body = await response.json()
+  expect(body.error.message).toContain('image_url.url')
+})
+
+test('node-llama-cpp adapter rejects non-text multimodal inputs explicitly', async () => {
+  const promptWithMeta = vi.fn()
+  const model = createNodeLlamaCppModel({
+    session: {
+      resetChatHistory() {},
+      getChatHistory() {
+        return []
+      },
+      setChatHistory() {},
+      promptWithMeta,
+      model: {
+        llama: {
+          async createGrammarForJsonSchema() {
+            throw new Error('grammar should not be created')
+          },
+        },
+      },
+    } as never,
+  })
+  const gateway = createGateway({
+    protocols: ['openai'],
+    modelRegistry: testModelRegistry({ vision: model }),
+  })
+
+  const response = await gateway.fetch('/v1/chat/completions', jsonRequest({
+    model: 'vision',
+    messages: [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'Describe this' },
+          { type: 'image_url', image_url: { url: 'data:image/png;base64,abc' } },
+        ],
+      },
+    ],
+  }))
+
+  expect(response.status).toBe(400)
+  expect(promptWithMeta).not.toHaveBeenCalled()
+  const body = await response.json()
+  expect(body.error).toMatchObject({
+    code: 'unsupported_request',
+    type: 'invalid_request_error',
+  })
+})
+
 test('resolves model files through node-llama-cpp with cache defaults', async () => {
   const onProgress = vi.fn()
 
@@ -536,6 +723,47 @@ test('createModelRegistry resolves sources and lazy-loads models by alias', asyn
   expect(result?.content).toBe('response from ./models/hf:user/model:Q4_K_M')
 })
 
+test('createModelRegistry supports mixed node-llama-cpp shorthand and backend factory entries', async () => {
+  const registry = await createModelRegistry({
+    cacheDir: './models',
+    models: [
+      nodeLlamaCppModel({
+        id: 'text',
+        source: 'text.gguf',
+      }),
+      llamaCppServerModel({
+        mode: 'remote',
+        id: 'vision',
+        aliases: ['vision-alias'],
+        baseUrl: 'http://llama-server',
+        capabilities: {
+          inputModalities: ['text', 'image'],
+          outputModalities: ['text'],
+          features: ['streaming'],
+        },
+        fetch: vi.fn() as never,
+      }),
+    ],
+  })
+
+  expect(registry.listModels()).toEqual([
+    { id: 'text' },
+    {
+      id: 'vision',
+      aliases: ['vision-alias'],
+      capabilities: {
+        inputModalities: ['text', 'image'],
+        outputModalities: ['text'],
+        features: ['streaming'],
+      },
+    },
+  ])
+  expect(nodeLlamaCppMocks.resolveModelFile).toHaveBeenCalledWith('text.gguf', expect.objectContaining({
+    directory: './models',
+  }))
+  expect(await registry.getModel('vision-alias')).toBeDefined()
+})
+
 test('createModelRegistry combines concurrent first loads for the same model', async () => {
   const registry = await createModelRegistry({
     models: [{ id: 'local', source: 'model.gguf' }],
@@ -587,6 +815,203 @@ test('model registry dispose releases loaded model resources', async () => {
   expect(nodeLlamaCppMocks.sequenceDisposers[0]).toHaveBeenCalled()
   expect(nodeLlamaCppMocks.contextDisposers[0]).toHaveBeenCalled()
   expect(nodeLlamaCppMocks.modelDisposers[0]).toHaveBeenCalled()
+})
+
+test('remote llama-server backend maps non-streaming requests and responses', async () => {
+  const seenRequests: Array<{ input: string, init: RequestInit }> = []
+  const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    seenRequests.push({ input: String(input), init: init ?? {} })
+    return Response.json({
+      choices: [
+        {
+          message: {
+            role: 'assistant',
+            content: null,
+            tool_calls: [
+              {
+                id: 'call_weather',
+                type: 'function',
+                function: {
+                  name: 'get_weather',
+                  arguments: '{"city":"Paris"}',
+                },
+              },
+            ],
+          },
+          finish_reason: 'tool_calls',
+        },
+      ],
+      usage: {
+        prompt_tokens: 5,
+        completion_tokens: 2,
+        total_tokens: 7,
+      },
+    })
+  }) as typeof fetch
+  const registry = await createModelRegistry({
+    models: [
+      llamaCppServerModel({
+        mode: 'remote',
+        id: 'vision',
+        baseUrl: 'http://llama-server/',
+        apiKey: 'secret',
+        fetch: fetchImpl,
+        capabilities: {
+          inputModalities: ['text', 'image'],
+          outputModalities: ['text'],
+          features: ['streaming', 'tool_calls'],
+        },
+        extraBody: { cache_prompt: true },
+      }),
+    ],
+  })
+  const gateway = createGateway({
+    protocols: ['openai'],
+    modelRegistry: registry,
+  })
+
+  const response = await gateway.fetch('/v1/chat/completions', jsonRequest({
+    model: 'vision',
+    messages: [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'Weather from image' },
+          { type: 'image_url', image_url: { url: 'data:image/png;base64,abc' } },
+        ],
+      },
+    ],
+    tools: [functionTool('get_weather')],
+  }))
+
+  expect(response.status).toBe(200)
+  const body = await response.json()
+  expect(body.choices[0].finish_reason).toBe('tool_calls')
+  expect(body.choices[0].message.tool_calls[0].id).toBe('call_weather')
+  expect(body.usage.total_tokens).toBe(7)
+
+  expect(seenRequests[0]?.input).toBe('http://llama-server/v1/chat/completions')
+  expect(new Headers(seenRequests[0]?.init.headers).get('authorization')).toBe('Bearer secret')
+  const upstreamBody = JSON.parse(String(seenRequests[0]?.init.body))
+  expect(upstreamBody.cache_prompt).toBe(true)
+  expect(upstreamBody.messages[0].content).toEqual([
+    { type: 'text', text: 'Weather from image' },
+    { type: 'image_url', image_url: { url: 'data:image/png;base64,abc' } },
+  ])
+})
+
+test('remote llama-server backend streams SSE chunks as gateway stream events', async () => {
+  const encoder = new TextEncoder()
+  const fetchImpl = vi.fn(async () => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"Hel"},"finish_reason":null}]}\n\n'))
+        controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"lo"},"finish_reason":null}]}\n\n'))
+        controller.enqueue(encoder.encode('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'))
+        controller.enqueue(encoder.encode('data: [DONE]\n\n'))
+        controller.close()
+      },
+    })
+    return new Response(body, {
+      headers: {
+        'content-type': 'text/event-stream',
+      },
+    })
+  }) as typeof fetch
+  const registry = await createModelRegistry({
+    models: [
+      llamaCppServerModel({
+        mode: 'remote',
+        id: 'remote',
+        baseUrl: 'http://llama-server',
+        fetch: fetchImpl,
+        capabilities: {
+          inputModalities: ['text'],
+          outputModalities: ['text'],
+          features: ['streaming'],
+        },
+      }),
+    ],
+  })
+
+  const model = await registry.getModel('remote')
+  const events = await collectAsync(model?.streamChat?.(gatewayChatRequest({ model: 'remote' })) ?? emptyAsync())
+
+  expect(events).toEqual([
+    { type: 'content_delta', delta: 'Hel' },
+    { type: 'content_delta', delta: 'lo' },
+    { type: 'finish', finishReason: 'stop', usage: undefined },
+  ])
+  const upstreamBody = JSON.parse(String(fetchImpl.mock.calls[0]?.[1]?.body))
+  expect(upstreamBody.stream).toBe(true)
+})
+
+test('managed llama-server backend starts a private process and disposes it', async () => {
+  const child = childProcessMocks.createProcess()
+  childProcessMocks.spawn.mockReturnValue(child)
+  const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+    if (String(input).endsWith('/health')) {
+      return Response.json({ status: 'ok' })
+    }
+
+    return Response.json({
+      choices: [
+        {
+          message: {
+            role: 'assistant',
+            content: 'from managed server',
+          },
+          finish_reason: 'stop',
+        },
+      ],
+    })
+  })
+  vi.stubGlobal('fetch', fetchImpl)
+
+  const registry = await createModelRegistry({
+    models: [
+      llamaCppServerModel({
+        id: 'managed',
+        binaryPath: 'llama-server.exe',
+        modelPath: 'model.gguf',
+        mmprojPath: 'mmproj.gguf',
+        args: ['--ctx-size', '8192'],
+        port: 3456,
+        startupTimeoutMs: 1_000,
+        apiKey: 'secret',
+        preload: true,
+      }),
+    ],
+  })
+
+  expect(childProcessMocks.spawn).toHaveBeenCalledWith(
+    'llama-server.exe',
+    [
+      '--host',
+      '127.0.0.1',
+      '--port',
+      '3456',
+      '-m',
+      'model.gguf',
+      '--mmproj',
+      'mmproj.gguf',
+      '--api-key',
+      'secret',
+      '--ctx-size',
+      '8192',
+    ],
+    expect.objectContaining({
+      shell: false,
+    }),
+  )
+
+  const model = await registry.getModel('managed')
+  const result = await model?.completeChat(gatewayChatRequest({ model: 'managed' }))
+  expect(result?.content).toBe('from managed server')
+  expect(new Headers(fetchImpl.mock.calls[0]?.[1]?.headers).get('authorization')).toBe('Bearer secret')
+
+  await registry.dispose?.()
+  expect(child.kill).toHaveBeenCalled()
 })
 
 test('binds the same protocol handlers through a Hono app', async () => {
@@ -1031,3 +1456,5 @@ async function collectAsync<T>(iterable: AsyncIterable<T>): Promise<T[]> {
 
   return values
 }
+
+async function* emptyAsync<T>(): AsyncIterable<T> {}
