@@ -1,6 +1,6 @@
-# node-llama-cpp-gateway
+# @sovea/node-llm-gateway
 
-OpenAI-compatible local gateway facade for `node-llama-cpp` model adapters.
+OpenAI-compatible gateway for Node/Electron local LLM backends, including `node-llama-cpp` and `llama.cpp` `llama-server`.
 
 The MVP supports:
 
@@ -13,7 +13,7 @@ The MVP supports:
 ## Usage
 
 ```ts
-import { createModelRegistry, serveGateway } from 'node-llama-cpp-gateway'
+import { createModelRegistry, serveGateway } from '@sovea/node-llm-gateway'
 
 const modelRegistry = await createModelRegistry({
   cacheDir: './models',
@@ -35,7 +35,7 @@ await serveGateway({
 For in-process protocol calls without a localhost server:
 
 ```ts
-import { createGateway } from 'node-llama-cpp-gateway'
+import { createGateway } from '@sovea/node-llm-gateway'
 
 const gateway = createGateway({
   modelRegistry,
@@ -57,7 +57,7 @@ The `node-llama-cpp` adapter defaults to resetting session history for each requ
 For custom model backends, implement `ModelRegistry` and return `GatewayModel` instances:
 
 ```ts
-import type { ModelRegistry } from 'node-llama-cpp-gateway'
+import type { ModelRegistry } from '@sovea/node-llm-gateway'
 
 const modelRegistry: ModelRegistry = {
   getModel(modelId) {

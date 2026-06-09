@@ -1,10 +1,10 @@
-# node-llama-cpp-gateway Technical Design Consensus
+# @sovea/node-llm-gateway Technical Design Consensus
 
-This file records the current project-level technical design consensus for `node-llama-cpp-gateway`. It should guide future implementation decisions, but it does not mean the final public API is fully frozen.
+This file records the current project-level technical design consensus for `@sovea/node-llm-gateway`. It should guide future implementation decisions, but it does not mean the final public API is fully frozen.
 
 ## Project Positioning
 
-`node-llama-cpp-gateway` is an npm package for local model access. It exposes local backend model capabilities through compatibility protocols such as OpenAI-compatible APIs and Anthropic-compatible APIs, either through in-memory fetch mode or through an optional localhost HTTP server.
+`@sovea/node-llm-gateway` is an npm package for local model access. It exposes local backend model capabilities through compatibility protocols such as OpenAI-compatible APIs and Anthropic-compatible APIs, either through in-memory fetch mode or through an optional localhost HTTP server.
 
 The initial backend is `node-llama-cpp`. The accepted direction is to also support `llama.cpp` through a `llama-server` backend so the project can reach llama.cpp capabilities that may not yet be exposed by `node-llama-cpp`, including multimodal inputs when supported by the selected `llama-server` build and model.
 

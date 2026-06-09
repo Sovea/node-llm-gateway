@@ -1,8 +1,8 @@
 {
-  "name": "@sovea/node-llama-cpp-gateway",
+  "name": "@sovea/node-llm-gateway",
   "type": "module",
   "version": "0.0.1",
-  "description": "OpenAI-compatible local gateway facade for node-llama-cpp model adapters.",
+  "description": "OpenAI-compatible gateway for Node/Electron local LLM backends.",
   "license": "MIT",
   "engines": {
     "node": ">=20"
