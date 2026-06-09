@@ -3,7 +3,7 @@ export type GatewayProtocolName = 'openai'
 export type GatewayProtocolInput = GatewayProtocolName | GatewayProtocol
 
 export interface CreateGatewayOptions {
-  model: GatewayModel
+  modelRegistry: ModelRegistry
   protocols: GatewayProtocolInput[]
 }
 
@@ -47,12 +47,23 @@ export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'OPTIONS'
 
 export interface GatewayCore {
   completeChat(request: GatewayChatRequest): Promise<GatewayChatResult>
-  streamChat(request: GatewayChatRequest): AsyncIterable<GatewayChatStreamEvent>
+  streamChat(request: GatewayChatRequest): Promise<AsyncIterable<GatewayChatStreamEvent>>
 }
 
 export interface GatewayModel {
   completeChat(request: GatewayChatRequest): Promise<GatewayChatResult>
   streamChat?(request: GatewayChatRequest): AsyncIterable<GatewayChatStreamEvent>
+}
+
+export interface ModelRegistry {
+  getModel(modelId: string): GatewayModel | undefined | Promise<GatewayModel | undefined>
+  listModels(): readonly ModelInfo[] | Promise<readonly ModelInfo[]>
+  dispose?(): void | Promise<void>
+}
+
+export interface ModelInfo {
+  id: string
+  aliases?: readonly string[]
 }
 
 export type GatewayMessageRole = 'system' | 'developer' | 'user' | 'assistant' | 'tool'

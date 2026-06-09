@@ -10,7 +10,7 @@ The primary mental model should remain simple for both direct in-process usage a
 
 ```ts
 const gateway = createGateway({
-  model,
+  modelRegistry,
   protocols: ['openai'],
 })
 
@@ -22,7 +22,7 @@ const response = await gateway.fetch('/v1/chat/completions', {
 
 ```ts
 await serveGateway({
-  model,
+  modelRegistry,
   port: 8080,
   protocols: ['openai'],
 })
@@ -112,12 +112,20 @@ The npm package should expose a simple facade first. Ordinary users should not n
 Recommended public exports:
 
 ```ts
-const model = createNodeLlamaCppModel({ session })
+const modelRegistry = await createModelRegistry({
+  cacheDir: './models',
+  models: [
+    {
+      id: 'local-llama',
+      source: 'hf:user/model:Q4_K_M',
+    },
+  ],
+})
 ```
 
 ```ts
 const gateway = createGateway({
-  model,
+  modelRegistry,
   protocols: ['openai'],
 })
 
@@ -129,7 +137,7 @@ const response = await gateway.fetch('/v1/chat/completions', {
 
 ```ts
 await serveGateway({
-  model,
+  modelRegistry,
   port: 8080,
   protocols: ['openai'],
 })
@@ -137,7 +145,7 @@ await serveGateway({
 
 ```ts
 const app = createGatewayApp({
-  model,
+  modelRegistry,
   protocols: ['openai', 'anthropic'],
 })
 ```
@@ -151,9 +159,57 @@ anthropicProtocol()
 
 Do not emphasize internal constructors such as `createGatewayCore` in the main README unless a concrete need for direct non-HTTP usage appears.
 
-The package must provide a real `node-llama-cpp` adapter for ordinary usage, not only a generic `GatewayModel` facade. The generic `GatewayModel` interface remains useful for tests, custom backends, and advanced integrations.
+The package must provide a real `node-llama-cpp` registry/adapter path for ordinary usage, not only a generic `GatewayModel` facade. The generic `GatewayModel` interface remains useful for tests, custom backends, and advanced integrations, but `createGateway` should receive a `ModelRegistry`.
 
 For OpenAI-compatible Chat Completions, the default `node-llama-cpp` adapter behavior should be stateless per request. It should reset session history, map incoming OpenAI `messages` into `node-llama-cpp` `ChatHistoryItem[]`, and use the final user message as the generation prompt when one is present. It should not rely on hidden reuse of the previous `LlamaChatSession` history to simulate conversation continuity.
+
+## Model Download, Cache, and Registry
+
+Model download and cache support is useful, but it belongs in the model adapter/registry lifecycle, not in protocol handlers and not as a responsibility of the gateway core.
+
+The project should reuse `node-llama-cpp`'s public model resolution and download APIs instead of implementing its own downloader. The accepted baseline is to use `resolveModelFile(...)` for:
+
+- HTTP(S) model URLs.
+- Hugging Face model URIs such as `hf:<user>/<model>:<quant>`.
+- Explicit cache directories through the `directory` option.
+- Existing-file reuse and the default size-based validation behavior provided by `node-llama-cpp`.
+- Progress callbacks, cancellation, tokens, endpoint overrides, and split GGUF handling when needed.
+
+Do not implement additional checksum or manifest validation in the first pass. `node-llama-cpp`'s current reusable validation is size-based, which is useful for detecting incomplete downloads but is not a cryptographic integrity check. The public API should avoid presenting this as strong verification. Strong checksum validation can be added later only if there is a concrete need and a clear API for single-file and split-file models.
+
+The accepted API direction is to expose a model registry separately from the gateway:
+
+```ts
+const registry = await createModelRegistry({
+  cacheDir: './models',
+  models: [
+    {
+      id: 'llama-3.1-8b-q4',
+      source: 'hf:user/model:Q4_K_M',
+    },
+  ],
+})
+
+const gateway = createGateway({
+  modelRegistry: registry,
+  protocols: ['openai'],
+})
+```
+
+Do not keep a direct single-model gateway entry point. Single-model usage should still go through a one-entry `ModelRegistry`.
+
+Design boundaries:
+
+- `createModelRegistry` owns model source declarations, cache directory handling, download/resolve behavior, model loading, model lookup, and eventual unload/disposal behavior.
+- `createGateway` owns protocol registration and request dispatch. It accepts a `modelRegistry`; it should not directly own `cacheDir`.
+- The OpenAI `model` field should select among already declared registry entries. It should not cause arbitrary on-demand downloads from request input.
+- A missing requested model should become a protocol-formatted request error.
+- OpenAI Chat Completions requests must select a declared model id or alias through the `model` field.
+- The gateway core should depend on an abstract model lookup/provider shape, not directly on `node-llama-cpp`.
+- `node-llama-cpp` imports for download/loading helpers should remain isolated to adapter/registry code so custom `GatewayModel` users are not forced into node-llama-cpp-specific behavior.
+- Per-model concurrency and session safety must be considered before encouraging multi-model server usage; a single mutable `LlamaChatSession` can be unsafe for concurrent requests if reused without coordination.
+
+If a shorter high-level convenience facade is later needed, prefer adding a node-llama-cpp-specific helper such as `createNodeLlamaCppGateway(...)` instead of putting `cacheDir` and download semantics directly into the generic `createGateway(...)` API or restoring `createGateway({ model })`.
 
 ## MVP Scope
 

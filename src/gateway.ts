@@ -18,7 +18,11 @@ export function createGateway(options: CreateGatewayOptions): Gateway {
     throw new ConfigurationError('At least one protocol must be explicitly declared')
   }
 
-  const core = createGatewayCore(options.model)
+  if (!options.modelRegistry) {
+    throw new ConfigurationError('A modelRegistry must be provided')
+  }
+
+  const core = createGatewayCore(options.modelRegistry)
   const routes = normalizeProtocols(options.protocols).flatMap((protocol) => {
     return protocol.routes({ core }).map((route) => ({
       ...route,

@@ -4,7 +4,14 @@ export { openAIProtocol } from './protocols/openai'
 export { createGatewayApp, serveGateway } from './server/hono'
 export { createGatewayCore } from './core'
 export { createNodeLlamaCppModel } from './adapters/node-llama-cpp'
+export { createModelRegistry, resolveModelFile } from './model-registry'
 export type { NodeLlamaCppModelOptions } from './adapters/node-llama-cpp'
+export type {
+  CreateModelRegistryOptions,
+  ModelFileResolveOptions,
+  ModelRegistryModelConfig,
+  ResolveModelFileOptions,
+} from './model-registry'
 export type {
   CreateGatewayAppOptions,
   CreateGatewayOptions,
@@ -26,5 +33,7 @@ export type {
   GatewayToolChoice,
   GatewayUsage,
   JsonObject,
+  ModelInfo,
+  ModelRegistry,
   ServeGatewayOptions,
 } from './types'

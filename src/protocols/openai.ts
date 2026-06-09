@@ -57,7 +57,11 @@ async function handleChatCompletions(core: GatewayCore, request: Request): Promi
   }
 
   if (chatRequest.stream) {
-    return streamChatCompletion(core, chatRequest)
+    try {
+      return await streamChatCompletion(core, chatRequest)
+    } catch (error) {
+      return formatGenerationError(error)
+    }
   }
 
   try {
@@ -68,17 +72,7 @@ async function handleChatCompletions(core: GatewayCore, request: Request): Promi
       },
     })
   } catch (error) {
-    if (error instanceof GatewayError) {
-      return openAIError(
-        error.message,
-        error.status,
-        error.status >= 500 ? 'server_error' : 'invalid_request_error',
-        undefined,
-        error.code,
-      )
-    }
-
-    return openAIError(error instanceof Error ? error.message : 'Model generation failed', 500, 'server_error')
+    return formatGenerationError(error)
   }
 }
 
@@ -367,9 +361,10 @@ function formatChatCompletion(request: GatewayChatRequest, result: GatewayChatRe
   }
 }
 
-function streamChatCompletion(core: GatewayCore, request: GatewayChatRequest): Response {
+async function streamChatCompletion(core: GatewayCore, request: GatewayChatRequest): Promise<Response> {
   const id = createId('chatcmpl')
   const created = nowSeconds()
+  const events = await core.streamChat(request)
   let finished = false
 
   const body = new ReadableStream<Uint8Array>({
@@ -381,7 +376,7 @@ function streamChatCompletion(core: GatewayCore, request: GatewayChatRequest): R
       try {
         send(formatChunk({ id, created, model: request.model, delta: { role: 'assistant' }, finishReason: null }))
 
-        for await (const event of core.streamChat(request)) {
+        for await (const event of events) {
           if (request.signal?.aborted) {
             break
           }
@@ -469,6 +464,20 @@ function streamChatCompletion(core: GatewayCore, request: GatewayChatRequest): R
       'x-accel-buffering': 'no',
     },
   })
+}
+
+function formatGenerationError(error: unknown): Response {
+  if (error instanceof GatewayError) {
+    return openAIError(
+      error.message,
+      error.status,
+      error.status >= 500 ? 'server_error' : 'invalid_request_error',
+      undefined,
+      error.code,
+    )
+  }
+
+  return openAIError(error instanceof Error ? error.message : 'Model generation failed', 500, 'server_error')
 }
 
 function formatChunk(options: {

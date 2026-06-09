@@ -1,32 +1,150 @@
-import { expect, test } from 'vitest'
-import {
+import { beforeEach, expect, test, vi } from 'vitest'
+import type {
+  GatewayChatRequest,
+  GatewayModel,
+  ModelRegistry,
+} from '../src'
+
+const nodeLlamaCppMocks = vi.hoisted(() => ({
+  activeGenerations: 0,
+  contextDisposers: [] as Array<() => unknown>,
+  getLlama: vi.fn(),
+  loadModel: vi.fn(),
+  maxActiveGenerations: 0,
+  modelDisposers: [] as Array<() => unknown>,
+  promptDelayMs: 0,
+  resolveModelFile: vi.fn(),
+  sequenceDisposers: [] as Array<() => unknown>,
+  sessions: [] as unknown[],
+}))
+
+vi.mock('node-llama-cpp', () => {
+  class LlamaChatSession {
+    readonly model = {
+      llama: {
+        async createGrammarForJsonSchema() {
+          throw new Error('grammar should not be created')
+        },
+      },
+    }
+
+    constructor(readonly options: { contextSequence: { modelPath: string } }) {
+      nodeLlamaCppMocks.sessions.push(this)
+    }
+
+    resetChatHistory() {}
+
+    getChatHistory() {
+      return []
+    }
+
+    setChatHistory() {}
+
+    async promptWithMeta() {
+      nodeLlamaCppMocks.activeGenerations += 1
+      nodeLlamaCppMocks.maxActiveGenerations = Math.max(
+        nodeLlamaCppMocks.maxActiveGenerations,
+        nodeLlamaCppMocks.activeGenerations,
+      )
+
+      try {
+        if (nodeLlamaCppMocks.promptDelayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, nodeLlamaCppMocks.promptDelayMs))
+        }
+
+        const responseText = `response from ${this.options.contextSequence.modelPath}`
+        return {
+          response: [responseText],
+          responseText,
+          stopReason: 'eogToken',
+          remainingGenerationAfterStop: undefined,
+        }
+      } finally {
+        nodeLlamaCppMocks.activeGenerations -= 1
+      }
+    }
+  }
+
+  return {
+    getLlama: nodeLlamaCppMocks.getLlama,
+    LlamaChatSession,
+    resolveModelFile: nodeLlamaCppMocks.resolveModelFile,
+  }
+})
+
+const {
   createGateway,
   createGatewayApp,
+  createModelRegistry,
   createNodeLlamaCppModel,
   GatewayError,
+  resolveModelFile,
   serveGateway,
-  type GatewayChatRequest,
-  type GatewayModel,
-} from '../src'
+} = await import('../src')
+
+beforeEach(() => {
+  nodeLlamaCppMocks.activeGenerations = 0
+  nodeLlamaCppMocks.contextDisposers = []
+  nodeLlamaCppMocks.maxActiveGenerations = 0
+  nodeLlamaCppMocks.modelDisposers = []
+  nodeLlamaCppMocks.promptDelayMs = 0
+  nodeLlamaCppMocks.sequenceDisposers = []
+  nodeLlamaCppMocks.sessions = []
+  nodeLlamaCppMocks.resolveModelFile.mockReset()
+  nodeLlamaCppMocks.resolveModelFile.mockImplementation(async (source: string, options: { directory?: string } = {}) => {
+    return `${options.directory ?? 'cache'}/${source}`
+  })
+  nodeLlamaCppMocks.loadModel.mockReset()
+  nodeLlamaCppMocks.loadModel.mockImplementation(async ({ modelPath }: { modelPath: string }) => {
+    const modelDispose = vi.fn()
+    const contextDispose = vi.fn()
+    const sequenceDispose = vi.fn()
+
+    nodeLlamaCppMocks.modelDisposers.push(modelDispose)
+    nodeLlamaCppMocks.contextDisposers.push(contextDispose)
+    nodeLlamaCppMocks.sequenceDisposers.push(sequenceDispose)
+
+    return {
+      dispose: modelDispose,
+      async createContext() {
+        return {
+          dispose: contextDispose,
+          getSequence() {
+            return {
+              dispose: sequenceDispose,
+              modelPath,
+            }
+          },
+        }
+      },
+    }
+  })
+  nodeLlamaCppMocks.getLlama.mockReset()
+  nodeLlamaCppMocks.getLlama.mockResolvedValue({
+    loadModel: nodeLlamaCppMocks.loadModel,
+  })
+})
 
 test('returns a non-streaming OpenAI-compatible chat completion', async () => {
   const seenRequests: GatewayChatRequest[] = []
   const gateway = createGateway({
     protocols: ['openai'],
-    model: {
-      async completeChat(request) {
-        seenRequests.push(request)
-        return {
-          content: 'Hello from local model',
-          finishReason: 'stop',
-          usage: {
-            promptTokens: 3,
-            completionTokens: 4,
-            totalTokens: 7,
-          },
-        }
+    modelRegistry: testModelRegistry({
+      'local-llama': {
+        async completeChat(request) {
+          seenRequests.push(request)
+          return {
+            content: 'Hello from local model',
+            finishReason: 'stop',
+            usage: {
+              promptTokens: 3,
+              completionTokens: 4,
+              totalTokens: 7,
+            },
+          }
+        },
       },
-    },
+    }),
   })
 
   const response = await gateway.fetch('/v1/chat/completions', jsonRequest({
@@ -57,15 +175,17 @@ test('passes Structured Outputs response_format to the model', async () => {
   let seenRequest: GatewayChatRequest | undefined
   const gateway = createGateway({
     protocols: ['openai'],
-    model: {
-      async completeChat(request) {
-        seenRequest = request
-        return {
-          content: '{"answer":"yes"}',
-          finishReason: 'stop',
-        }
+    modelRegistry: testModelRegistry({
+      'local-llama': {
+        async completeChat(request) {
+          seenRequest = request
+          return {
+            content: '{"answer":"yes"}',
+            finishReason: 'stop',
+          }
+        },
       },
-    },
+    }),
   })
 
   const response = await gateway.fetch('/v1/chat/completions', jsonRequest({
@@ -102,12 +222,14 @@ test('rejects unsupported strict Structured Outputs schemas before model invocat
   let invoked = false
   const gateway = createGateway({
     protocols: ['openai'],
-    model: {
-      async completeChat() {
-        invoked = true
-        return { content: null }
+    modelRegistry: testModelRegistry({
+      'local-llama': {
+        async completeChat() {
+          invoked = true
+          return { content: null }
+        },
       },
-    },
+    }),
   })
 
   const response = await gateway.fetch('/v1/chat/completions', jsonRequest({
@@ -138,14 +260,16 @@ test('rejects unsupported strict Structured Outputs schemas before model invocat
 test('maps model GatewayError to OpenAI-compatible error responses', async () => {
   const gateway = createGateway({
     protocols: ['openai'],
-    model: {
-      async completeChat() {
-        throw new GatewayError('Unsupported request shape', {
-          status: 400,
-          code: 'unsupported_request',
-        })
+    modelRegistry: testModelRegistry({
+      'local-llama': {
+        async completeChat() {
+          throw new GatewayError('Unsupported request shape', {
+            status: 400,
+            code: 'unsupported_request',
+          })
+        },
       },
-    },
+    }),
   })
 
   const response = await gateway.fetch('/v1/chat/completions', jsonRequest({
@@ -166,33 +290,35 @@ test('returns parallel OpenAI-compatible tool calls without executing tools', as
   let seenRequest: GatewayChatRequest | undefined
   const gateway = createGateway({
     protocols: ['openai'],
-    model: {
-      async completeChat(request) {
-        seenRequest = request
-        return {
-          content: null,
-          finishReason: 'tool_calls',
-          toolCalls: [
-            {
-              id: 'call_weather',
-              type: 'function',
-              function: {
-                name: 'get_weather',
-                arguments: '{"city":"Paris"}',
+    modelRegistry: testModelRegistry({
+      'local-llama': {
+        async completeChat(request) {
+          seenRequest = request
+          return {
+            content: null,
+            finishReason: 'tool_calls',
+            toolCalls: [
+              {
+                id: 'call_weather',
+                type: 'function',
+                function: {
+                  name: 'get_weather',
+                  arguments: '{"city":"Paris"}',
+                },
               },
-            },
-            {
-              id: 'call_time',
-              type: 'function',
-              function: {
-                name: 'get_time',
-                arguments: '{"city":"Paris"}',
+              {
+                id: 'call_time',
+                type: 'function',
+                function: {
+                  name: 'get_time',
+                  arguments: '{"city":"Paris"}',
+                },
               },
-            },
-          ],
-        }
+            ],
+          }
+        },
       },
-    },
+    }),
   })
 
   const response = await gateway.fetch('/v1/chat/completions', jsonRequest({
@@ -256,7 +382,9 @@ test('streams OpenAI-compatible content and tool call chunks', async () => {
 
   const gateway = createGateway({
     protocols: ['openai'],
-    model,
+    modelRegistry: testModelRegistry({
+      'local-llama': model,
+    }),
   })
 
   const response = await gateway.fetch('/v1/chat/completions', jsonRequest({
@@ -285,17 +413,195 @@ test('streams OpenAI-compatible content and tool call chunks', async () => {
   expect(chunks.at(-1).choices[0].finish_reason).toBe('tool_calls')
 })
 
+test('routes OpenAI requests by registry model id and alias', async () => {
+  const seenModels: string[] = []
+  const gateway = createGateway({
+    protocols: ['openai'],
+    modelRegistry: testModelRegistry({
+      primary: {
+        async completeChat(request) {
+          seenModels.push(request.model)
+          return { content: 'from primary' }
+        },
+      },
+      secondary: {
+        async completeChat(request) {
+          seenModels.push(request.model)
+          return { content: 'from secondary' }
+        },
+      },
+    }, {
+      local: 'primary',
+    }),
+  })
+
+  const primary = await gateway.fetch('/v1/chat/completions', jsonRequest({
+    model: 'local',
+    messages: [{ role: 'user', content: 'hello' }],
+  }))
+  const secondary = await gateway.fetch('/v1/chat/completions', jsonRequest({
+    model: 'secondary',
+    messages: [{ role: 'user', content: 'hello' }],
+  }))
+
+  expect((await primary.json()).choices[0].message.content).toBe('from primary')
+  expect((await secondary.json()).choices[0].message.content).toBe('from secondary')
+  expect(seenModels).toEqual(['local', 'secondary'])
+})
+
+test('returns OpenAI-compatible model_not_found errors before streaming starts', async () => {
+  const gateway = createGateway({
+    protocols: ['openai'],
+    modelRegistry: testModelRegistry({
+      known: {
+        async completeChat() {
+          return { content: 'known' }
+        },
+      },
+    }),
+  })
+
+  const response = await gateway.fetch('/v1/chat/completions', jsonRequest({
+    model: 'missing',
+    stream: true,
+    messages: [{ role: 'user', content: 'hello' }],
+  }))
+
+  expect(response.status).toBe(400)
+  expect(response.headers.get('content-type')).toContain('application/json')
+  const body = await response.json()
+  expect(body.error).toMatchObject({
+    code: 'model_not_found',
+    type: 'invalid_request_error',
+  })
+})
+
+test('resolves model files through node-llama-cpp with cache defaults', async () => {
+  const onProgress = vi.fn()
+
+  const modelPath = await resolveModelFile({
+    source: 'hf:user/model:Q4_K_M',
+    cacheDir: './models',
+    verify: true,
+    download: 'auto',
+    parallel: 2,
+    tokens: { huggingFace: 'token' },
+    onProgress,
+  })
+
+  expect(modelPath).toBe('./models/hf:user/model:Q4_K_M')
+  expect(nodeLlamaCppMocks.resolveModelFile).toHaveBeenCalledWith('hf:user/model:Q4_K_M', expect.objectContaining({
+    cli: false,
+    directory: './models',
+    download: 'auto',
+    onProgress,
+    parallel: 2,
+    tokens: { huggingFace: 'token' },
+    verify: true,
+  }))
+})
+
+test('createModelRegistry rejects duplicate ids and aliases', async () => {
+  await expect(createModelRegistry({
+    models: [
+      { id: 'local', source: 'a.gguf' },
+      { id: 'other', source: 'b.gguf', aliases: ['local'] },
+    ],
+  })).rejects.toThrow('Duplicate model id or alias "local"')
+})
+
+test('createModelRegistry resolves sources and lazy-loads models by alias', async () => {
+  const registry = await createModelRegistry({
+    cacheDir: './models',
+    models: [
+      {
+        id: 'local',
+        source: 'hf:user/model:Q4_K_M',
+        aliases: ['alias'],
+      },
+    ],
+  })
+
+  expect(nodeLlamaCppMocks.resolveModelFile).toHaveBeenCalledTimes(1)
+  expect(nodeLlamaCppMocks.getLlama).not.toHaveBeenCalled()
+
+  const model = await registry.getModel('alias')
+  expect(model).toBeDefined()
+  expect(nodeLlamaCppMocks.getLlama).toHaveBeenCalledTimes(1)
+  expect(nodeLlamaCppMocks.loadModel).toHaveBeenCalledWith({
+    modelPath: './models/hf:user/model:Q4_K_M',
+  })
+
+  const result = await model?.completeChat(gatewayChatRequest({ model: 'alias' }))
+  expect(result?.content).toBe('response from ./models/hf:user/model:Q4_K_M')
+})
+
+test('createModelRegistry combines concurrent first loads for the same model', async () => {
+  const registry = await createModelRegistry({
+    models: [{ id: 'local', source: 'model.gguf' }],
+  })
+
+  const [first, second] = await Promise.all([
+    registry.getModel('local'),
+    registry.getModel('local'),
+  ])
+
+  expect(first).toBe(second)
+  expect(nodeLlamaCppMocks.getLlama).toHaveBeenCalledTimes(1)
+  expect(nodeLlamaCppMocks.loadModel).toHaveBeenCalledTimes(1)
+})
+
+test('registry-loaded models serialize same-model generation and allow different models concurrently', async () => {
+  nodeLlamaCppMocks.promptDelayMs = 20
+  const registry = await createModelRegistry({
+    models: [
+      { id: 'first', source: 'hf:user/first:Q4_K_M' },
+      { id: 'second', source: 'hf:user/second:Q4_K_M' },
+    ],
+  })
+
+  const first = await registry.getModel('first')
+  await Promise.all([
+    first?.completeChat(gatewayChatRequest({ model: 'first' })),
+    first?.completeChat(gatewayChatRequest({ model: 'first' })),
+  ])
+  expect(nodeLlamaCppMocks.maxActiveGenerations).toBe(1)
+
+  nodeLlamaCppMocks.maxActiveGenerations = 0
+  const second = await registry.getModel('second')
+  await Promise.all([
+    first?.completeChat(gatewayChatRequest({ model: 'first' })),
+    second?.completeChat(gatewayChatRequest({ model: 'second' })),
+  ])
+  expect(nodeLlamaCppMocks.maxActiveGenerations).toBe(2)
+})
+
+test('model registry dispose releases loaded model resources', async () => {
+  const registry = await createModelRegistry({
+    models: [{ id: 'local', source: 'model.gguf' }],
+  })
+
+  await registry.getModel('local')
+  await registry.dispose?.()
+
+  expect(nodeLlamaCppMocks.sequenceDisposers[0]).toHaveBeenCalled()
+  expect(nodeLlamaCppMocks.contextDisposers[0]).toHaveBeenCalled()
+  expect(nodeLlamaCppMocks.modelDisposers[0]).toHaveBeenCalled()
+})
+
 test('binds the same protocol handlers through a Hono app', async () => {
   const app = createGatewayApp({
     protocols: ['openai'],
-    model: {
-      async completeChat() {
-        return {
-          content: 'from hono',
-          finishReason: 'stop',
-        }
+    modelRegistry: testModelRegistry({
+      'local-llama': {
+        async completeChat() {
+          return {
+            content: 'from hono',
+            finishReason: 'stop',
+          }
+        },
       },
-    },
+    }),
   })
 
   const response = await app.request('/v1/chat/completions', jsonRequest({
@@ -312,14 +618,16 @@ test('serves the OpenAI-compatible route over a localhost HTTP server', async ()
   const served = serveGateway({
     port: 0,
     protocols: ['openai'],
-    model: {
-      async completeChat() {
-        return {
-          content: 'from localhost',
-          finishReason: 'stop',
-        }
+    modelRegistry: testModelRegistry({
+      'local-llama': {
+        async completeChat() {
+          return {
+            content: 'from localhost',
+            finishReason: 'stop',
+          }
+        },
       },
-    },
+    }),
   })
 
   try {
@@ -653,6 +961,22 @@ test('streams node-llama-cpp adapter results even without text callbacks', async
     { type: 'finish', finishReason: 'stop', usage: undefined },
   ])
 })
+
+function testModelRegistry(models: Record<string, GatewayModel>, aliases: Record<string, string> = {}): ModelRegistry {
+  return {
+    getModel(modelId) {
+      return models[aliases[modelId] ?? modelId]
+    },
+    listModels() {
+      return Object.keys(models).map((id) => ({
+        id,
+        aliases: Object.entries(aliases)
+          .filter(([, target]) => target === id)
+          .map(([alias]) => alias),
+      }))
+    },
+  }
+}
 
 function jsonRequest(body: unknown): RequestInit {
   return {
