@@ -6,11 +6,10 @@ import type {
 } from 'node-llama-cpp'
 import { resolveLlamaCppArtifacts } from './artifacts/llama-cpp'
 import type { LlamaCppArtifacts } from './artifacts/llama-cpp'
-import { createNodeLlamaCppModel } from './adapters/node-llama-cpp'
+import { createNodeLlamaCppModel } from './adapters/node-llama-cpp/index'
+import { streamFromComplete } from './model-runtime'
 import { GatewayConfigurationError } from './types'
 import type {
-  GatewayChatResult,
-  GatewayChatStreamEvent,
   GatewayModel,
   ModelInfo,
   ModelRegistry,
@@ -312,31 +311,6 @@ function serializeGatewayModel(model: GatewayModel): GatewayModel {
         return streamFromComplete(model.completeChat(request))
       })
     },
-  }
-}
-
-async function* streamFromComplete(resultPromise: Promise<GatewayChatResult>): AsyncIterable<GatewayChatStreamEvent> {
-  const result = await resultPromise
-
-  if (result.content) {
-    yield {
-      type: 'content_delta',
-      delta: result.content,
-    }
-  }
-
-  for (const [index, toolCall] of (result.toolCalls ?? []).entries()) {
-    yield {
-      type: 'tool_call',
-      index,
-      toolCall,
-    }
-  }
-
-  yield {
-    type: 'finish',
-    finishReason: result.finishReason,
-    usage: result.usage,
   }
 }
 

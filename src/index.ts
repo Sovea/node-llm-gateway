@@ -1,15 +1,14 @@
-export { createGateway } from './gateway'
+export { createGateway, createGatewayCore } from './gateway'
 export { GatewayConfigurationError, GatewayError } from './types'
-export { openAIProtocol } from './protocols/openai'
+export { openAIProtocol } from './protocols/openai/index'
 export { createGatewayApp, serveGateway } from './server/hono'
 export type { ServedGateway } from './server/hono'
-export { createGatewayCore } from './core'
 export { llamaCppArtifacts, resolveLlamaCppArtifacts } from './artifacts/llama-cpp'
-export { createNodeLlamaCppModel } from './adapters/node-llama-cpp'
-export { llamaCppServerModel } from './adapters/llama-cpp-server'
+export { createNodeLlamaCppModel } from './adapters/node-llama-cpp/index'
+export { llamaCppServerModel } from './adapters/llama-cpp-server/index'
 export { createModelRegistry, modelRegistryEntry, nodeLlamaCppModel } from './model-registry'
-export type { NodeLlamaCppModelOptions } from './adapters/node-llama-cpp'
-export type { LlamaCppServerModelOptions } from './adapters/llama-cpp-server'
+export type { NodeLlamaCppModelOptions } from './adapters/node-llama-cpp/index'
+export type { LlamaCppServerModelOptions } from './adapters/llama-cpp-server/index'
 export type {
   LlamaCppArtifactRole,
   LlamaCppArtifactResolveOptions,

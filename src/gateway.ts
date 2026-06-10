@@ -1,12 +1,14 @@
-import { createGatewayCore } from './core'
-import { openAIProtocol } from './protocols/openai'
+import { getRequiredModel, streamFromComplete } from './model-runtime'
+import { openAIProtocol } from './protocols/openai/index'
 import type {
   CreateGatewayOptions,
   Gateway,
+  GatewayCore,
   GatewayFetchInput,
   GatewayProtocol,
   GatewayProtocolInput,
   HttpMethod,
+  ModelRegistry,
   RegisteredGatewayRoute,
 } from './types'
 import { GatewayConfigurationError as ConfigurationError } from './types'
@@ -43,6 +45,23 @@ export function createGateway(options: CreateGatewayOptions): Gateway {
       }
 
       return route.handle(request)
+    },
+  }
+}
+
+export function createGatewayCore(modelRegistry: ModelRegistry): GatewayCore {
+  return {
+    async completeChat(request) {
+      const model = await getRequiredModel(modelRegistry, request.model)
+      return model.completeChat(request)
+    },
+    async streamChat(request) {
+      const model = await getRequiredModel(modelRegistry, request.model)
+      if (model.streamChat) {
+        return model.streamChat(request)
+      }
+
+      return streamFromComplete(model.completeChat(request))
     },
   }
 }

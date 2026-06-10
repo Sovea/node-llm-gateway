@@ -1,30 +1,12 @@
 import type {
   GatewayChatResult,
   GatewayChatStreamEvent,
-  GatewayCore,
   GatewayModel,
   ModelRegistry,
 } from './types'
 import { GatewayError } from './types'
 
-export function createGatewayCore(modelRegistry: ModelRegistry): GatewayCore {
-  return {
-    async completeChat(request) {
-      const model = await getRequestModel(modelRegistry, request.model)
-      return model.completeChat(request)
-    },
-    async streamChat(request) {
-      const model = await getRequestModel(modelRegistry, request.model)
-      if (model.streamChat) {
-        return model.streamChat(request)
-      }
-
-      return streamFromComplete(model.completeChat(request))
-    },
-  }
-}
-
-async function getRequestModel(modelRegistry: ModelRegistry, modelId: string): Promise<GatewayModel> {
+export async function getRequiredModel(modelRegistry: ModelRegistry, modelId: string): Promise<GatewayModel> {
   const model = await modelRegistry.getModel(modelId)
   if (!model) {
     throw new GatewayError(`Model not found: ${modelId}`, {
@@ -36,7 +18,9 @@ async function getRequestModel(modelRegistry: ModelRegistry, modelId: string): P
   return model
 }
 
-async function* streamFromComplete(resultPromise: Promise<GatewayChatResult>): AsyncIterable<GatewayChatStreamEvent> {
+export async function* streamFromComplete(
+  resultPromise: Promise<GatewayChatResult>,
+): AsyncIterable<GatewayChatStreamEvent> {
   const result = await resultPromise
 
   if (result.content) {
