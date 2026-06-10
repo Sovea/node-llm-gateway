@@ -2,7 +2,9 @@ import { spawn } from 'node:child_process'
 import { createServer } from 'node:net'
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import type { AddressInfo } from 'node:net'
-import type { LoadedRegistryModel, ModelRegistryModelFactoryConfig } from '../model-registry'
+import { resolveLlamaCppArtifacts } from '../artifacts/llama-cpp'
+import type { LlamaCppArtifacts } from '../artifacts/llama-cpp'
+import type { LoadedRegistryModel, ModelRegistryLoadContext, ModelRegistryModelFactoryConfig } from '../model-registry'
 import { GatewayError } from '../types'
 import type {
   GatewayChatMessage,
@@ -26,8 +28,7 @@ export type LlamaCppServerModelOptions =
 export interface LlamaCppServerManagedModelOptions extends LlamaCppServerBaseModelOptions {
   mode?: 'managed'
   binaryPath: string
-  modelPath: string
-  mmprojPath?: string
+  artifacts: LlamaCppArtifacts
   args?: readonly string[]
   cwd?: string
   env?: Record<string, string>
@@ -100,10 +101,10 @@ export function llamaCppServerModel(options: LlamaCppServerModelOptions): ModelR
       ...(capabilities ? { capabilities } : {}),
     },
     preload: options.mode !== 'remote' && options.preload === true,
-    async load() {
+    async load(context) {
       const model = options.mode === 'remote'
         ? createRemoteModel(options)
-        : await createManagedModel(options)
+        : await createManagedModel(options, context)
 
       return {
         model,
@@ -113,14 +114,20 @@ export function llamaCppServerModel(options: LlamaCppServerModelOptions): ModelR
   }
 }
 
-async function createManagedModel(options: LlamaCppServerManagedModelOptions): Promise<LlamaCppServerGatewayModel> {
+async function createManagedModel(
+  options: LlamaCppServerManagedModelOptions,
+  context: ModelRegistryLoadContext,
+): Promise<LlamaCppServerGatewayModel> {
+  const artifacts = await resolveLlamaCppArtifacts(options.artifacts, {
+    cacheDir: context.cacheDir,
+  })
   const apiKey = options.apiKey === 'auto'
     ? createInternalApiKey()
     : options.apiKey
   const process = new LlamaCppServerProcess({
     binaryPath: options.binaryPath,
-    modelPath: options.modelPath,
-    mmprojPath: options.mmprojPath,
+    modelPath: artifacts.model.path,
+    mmprojPath: artifacts.mmproj?.path,
     args: options.args,
     cwd: options.cwd,
     env: options.env,

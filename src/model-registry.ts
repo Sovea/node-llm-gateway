@@ -3,8 +3,9 @@ import type {
   LlamaContextOptions,
   LlamaModelOptions,
   LlamaOptions,
-  ResolveModelFileOptions as NodeResolveModelFileOptions,
 } from 'node-llama-cpp'
+import { resolveLlamaCppArtifacts } from './artifacts/llama-cpp'
+import type { LlamaCppArtifacts } from './artifacts/llama-cpp'
 import { createNodeLlamaCppModel } from './adapters/node-llama-cpp'
 import { GatewayConfigurationError } from './types'
 import type {
@@ -15,30 +16,24 @@ import type {
   ModelRegistry,
 } from './types'
 
-export interface ResolveModelFileOptions extends Omit<NodeResolveModelFileOptions, 'directory'> {
-  source: string
-  cacheDir?: string
-}
-
-export type ModelFileResolveOptions = Omit<ResolveModelFileOptions, 'source' | 'cacheDir'>
-
 export interface CreateModelRegistryOptions {
   cacheDir?: string
   models: readonly ModelRegistryModelConfig[]
   preload?: true | readonly string[]
-  resolve?: ModelFileResolveOptions
-  llamaOptions?: LlamaOptions
 }
 
-export type ModelRegistryModelConfig =
-  | NodeLlamaCppModelRegistryConfig
-  | ModelRegistryModelFactoryConfig
+export interface ModelRegistryLoadContext {
+  cacheDir?: string
+}
+
+export type ModelRegistryModelConfig = ModelRegistryModelFactoryConfig
 
 export interface NodeLlamaCppModelRegistryConfig {
   id: string
-  source: string
   aliases?: readonly string[]
-  resolve?: ModelFileResolveOptions
+  artifacts: LlamaCppArtifacts
+  preload?: boolean
+  llamaOptions?: LlamaOptions
   modelOptions?: Omit<LlamaModelOptions, 'modelPath'>
   contextOptions?: LlamaContextOptions
   chatSessionOptions?: Omit<LlamaChatSessionOptions, 'contextSequence'>
@@ -48,7 +43,7 @@ export interface ModelRegistryModelFactoryConfig {
   kind: 'model-factory'
   info: ModelInfo
   preload?: boolean
-  load(): GatewayModel | LoadedRegistryModel | Promise<GatewayModel | LoadedRegistryModel>
+  load(context: ModelRegistryLoadContext): GatewayModel | LoadedRegistryModel | Promise<GatewayModel | LoadedRegistryModel>
 }
 
 export interface LoadedRegistryModel {
@@ -69,23 +64,26 @@ interface LoadedModel {
   readonly resources: readonly unknown[]
 }
 
-export function nodeLlamaCppModel(options: NodeLlamaCppModelRegistryConfig): NodeLlamaCppModelRegistryConfig {
-  return options
+export function nodeLlamaCppModel(options: NodeLlamaCppModelRegistryConfig): ModelRegistryModelFactoryConfig {
+  return {
+    kind: 'model-factory',
+    info: {
+      id: options.id,
+      ...(options.aliases ? { aliases: options.aliases } : {}),
+    },
+    preload: options.preload === true,
+    async load(context) {
+      const artifacts = await resolveLlamaCppArtifacts(options.artifacts, {
+        cacheDir: context.cacheDir,
+      })
+
+      return createLoadedNodeLlamaCppModel(options, artifacts.model.path)
+    },
+  }
 }
 
 export function modelRegistryEntry(options: ModelRegistryModelFactoryConfig): ModelRegistryModelFactoryConfig {
   return options
-}
-
-export async function resolveModelFile(options: ResolveModelFileOptions): Promise<string> {
-  const { source, cacheDir, ...resolveOptions } = options
-  const { resolveModelFile: resolveNodeLlamaCppModelFile } = await import('node-llama-cpp')
-
-  return resolveNodeLlamaCppModelFile(source, {
-    ...resolveOptions,
-    directory: cacheDir,
-    cli: resolveOptions.cli ?? false,
-  })
 }
 
 export async function createModelRegistry(options: CreateModelRegistryOptions): Promise<ModelRegistry> {
@@ -128,41 +126,28 @@ async function prepareModelRecord(
   definition: ModelRegistryModelConfig,
   options: CreateModelRegistryOptions,
 ): Promise<PreparedModelRecord> {
-  if (isModelFactoryConfig(definition)) {
-    return {
-      info: definition.info,
-      preload: definition.preload === true,
-      load: async () => normalizeLoadedModel(await definition.load()),
-    }
+  if (!isModelFactoryConfig(definition)) {
+    throw new GatewayConfigurationError('Model declarations must be model factory entries')
   }
 
-  const modelPath = await resolveModelFile({
-    ...options.resolve,
-    ...definition.resolve,
-    source: definition.source,
-    cacheDir: options.cacheDir,
-  })
-
   return {
-    info: {
-      id: definition.id,
-      ...(definition.aliases ? { aliases: definition.aliases } : {}),
-    },
-    preload: false,
-    load: () => createLoadedNodeLlamaCppModel(definition, modelPath, options.llamaOptions),
+    info: definition.info,
+    preload: definition.preload === true,
+    load: async () => normalizeLoadedModel(await definition.load({
+      cacheDir: options.cacheDir,
+    })),
   }
 }
 
 async function createLoadedNodeLlamaCppModel(
   definition: NodeLlamaCppModelRegistryConfig,
   modelPath: string,
-  llamaOptions: LlamaOptions | undefined,
 ): Promise<LoadedModel> {
   const resources: unknown[] = []
 
   try {
     const { getLlama, LlamaChatSession } = await import('node-llama-cpp')
-    const llama = await getLlama(llamaOptions)
+    const llama = await getLlama(definition.llamaOptions)
     const llamaModel = await llama.loadModel({
       ...definition.modelOptions,
       modelPath,
@@ -214,18 +199,18 @@ function isLoadedRegistryModel(value: GatewayModel | LoadedRegistryModel): value
 }
 
 function getModelInfo(definition: ModelRegistryModelConfig): ModelInfo {
-  if (isModelFactoryConfig(definition)) {
-    return definition.info
+  if (!isModelFactoryConfig(definition)) {
+    throw new GatewayConfigurationError('Model declarations must be model factory entries')
   }
 
-  return {
-    id: definition.id,
-    ...(definition.aliases ? { aliases: definition.aliases } : {}),
-  }
+  return definition.info
 }
 
-function isModelFactoryConfig(definition: ModelRegistryModelConfig): definition is ModelRegistryModelFactoryConfig {
-  return 'kind' in definition && definition.kind === 'model-factory'
+function isModelFactoryConfig(definition: unknown): definition is ModelRegistryModelFactoryConfig {
+  return typeof definition === 'object'
+    && definition !== null
+    && 'kind' in definition
+    && definition.kind === 'model-factory'
 }
 
 function assertModelKey(value: string, label: string): void {

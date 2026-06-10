@@ -13,15 +13,17 @@ The MVP supports:
 ## Usage
 
 ```ts
-import { createModelRegistry, serveGateway } from '@sovea/node-llm-gateway'
+import { createModelRegistry, llamaCppArtifacts, nodeLlamaCppModel, serveGateway } from '@sovea/node-llm-gateway'
 
 const modelRegistry = await createModelRegistry({
   cacheDir: './models',
   models: [
-    {
+    nodeLlamaCppModel({
       id: 'local-llama',
-      source: 'hf:user/model:Q4_K_M',
-    },
+      artifacts: llamaCppArtifacts({
+        model: { source: 'hf:user/model:Q4_K_M' },
+      }),
+    }),
   ],
 })
 
@@ -51,6 +53,8 @@ const response = await gateway.fetch('/v1/chat/completions', {
   }),
 })
 ```
+
+Model artifacts are cached per file under `cacheDir/artifacts/<name>-<hash>/`. The hash is based on the artifact source with query strings removed, so signed URLs and download-only query parameters do not fragment the cache. Use `cacheId` on an artifact when the query string is part of the real file identity.
 
 The `node-llama-cpp` adapter defaults to resetting session history for each request, matching the stateless OpenAI Chat Completions request model. It maps request `messages` into `node-llama-cpp` chat history, then prompts from the final user message when one is present. Tool calls are returned as OpenAI-compatible `tool_calls`; the gateway does not execute caller tools.
 

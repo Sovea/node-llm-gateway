@@ -135,9 +135,10 @@ const {
   createModelRegistry,
   createNodeLlamaCppModel,
   GatewayError,
+  llamaCppArtifacts,
   llamaCppServerModel,
   nodeLlamaCppModel,
-  resolveModelFile,
+  resolveLlamaCppArtifacts,
   serveGateway,
 } = await import('../src')
 
@@ -663,23 +664,34 @@ test('node-llama-cpp adapter rejects non-text multimodal inputs explicitly', asy
   })
 })
 
-test('resolves model files through node-llama-cpp with cache defaults', async () => {
+test('resolves llama.cpp model artifacts through node-llama-cpp with cache defaults', async () => {
   const onProgress = vi.fn()
 
-  const modelPath = await resolveModelFile({
-    source: 'hf:user/model:Q4_K_M',
+  const artifacts = await resolveLlamaCppArtifacts(llamaCppArtifacts({
+    model: {
+      source: 'hf:user/model:Q4_K_M',
+      resolve: {
+        verify: true,
+        download: 'auto',
+        parallel: 2,
+        tokens: { huggingFace: 'token' },
+        onProgress,
+      },
+    },
+  }), {
     cacheDir: './models',
-    verify: true,
-    download: 'auto',
-    parallel: 2,
-    tokens: { huggingFace: 'token' },
-    onProgress,
   })
 
-  expect(modelPath).toBe('./models/hf:user/model:Q4_K_M')
+  expect(artifacts).toEqual({
+    kind: 'llama.cpp-artifacts',
+    model: {
+      source: 'hf:user/model:Q4_K_M',
+      path: expect.stringMatching(modelArtifactPathPattern('model-q4-k-m', 'hf:user/model:Q4_K_M')),
+    },
+  })
   expect(nodeLlamaCppMocks.resolveModelFile).toHaveBeenCalledWith('hf:user/model:Q4_K_M', expect.objectContaining({
     cli: false,
-    directory: './models',
+    directory: expect.stringMatching(artifactDirectoryPattern('model-q4-k-m')),
     download: 'auto',
     onProgress,
     parallel: 2,
@@ -688,48 +700,202 @@ test('resolves model files through node-llama-cpp with cache defaults', async ()
   }))
 })
 
+test('resolves llama.cpp model and mmproj artifacts as a set', async () => {
+  const artifacts = await resolveLlamaCppArtifacts(llamaCppArtifacts({
+    model: { source: 'vision.gguf' },
+    mmproj: {
+      source: 'mmproj.gguf',
+      resolve: { download: 'auto' },
+    },
+  }), {
+    cacheDir: './models',
+  })
+
+  expect(artifacts).toEqual({
+    kind: 'llama.cpp-artifacts',
+    model: {
+      source: 'vision.gguf',
+      path: expect.stringMatching(modelArtifactPathPattern('vision-gguf', 'vision.gguf')),
+    },
+    mmproj: {
+      source: 'mmproj.gguf',
+      path: expect.stringMatching(modelArtifactPathPattern('mmproj-gguf', 'mmproj.gguf')),
+    },
+  })
+  expect(nodeLlamaCppMocks.resolveModelFile).toHaveBeenNthCalledWith(1, 'vision.gguf', expect.objectContaining({
+    directory: expect.stringMatching(artifactDirectoryPattern('vision-gguf')),
+  }))
+  expect(nodeLlamaCppMocks.resolveModelFile).toHaveBeenNthCalledWith(2, 'mmproj.gguf', expect.objectContaining({
+    directory: expect.stringMatching(artifactDirectoryPattern('mmproj-gguf')),
+    download: 'auto',
+  }))
+})
+
+test('uses one cache directory for sources that only differ by query string', async () => {
+  await resolveLlamaCppArtifacts(llamaCppArtifacts({
+    model: { source: 'https://example.com/shared.gguf?download=true' },
+    mmproj: { source: 'https://example.com/shared.gguf?token=secret' },
+  }), {
+    cacheDir: './models',
+  })
+
+  const firstDirectory = nodeLlamaCppMocks.resolveModelFile.mock.calls[0]?.[1]?.directory
+  const secondDirectory = nodeLlamaCppMocks.resolveModelFile.mock.calls[1]?.[1]?.directory
+
+  expect(firstDirectory).toEqual(expect.stringMatching(artifactDirectoryPattern('shared-gguf')))
+  expect(secondDirectory).toBe(firstDirectory)
+})
+
+test('uses artifact cacheId as an explicit cache namespace', async () => {
+  await resolveLlamaCppArtifacts(llamaCppArtifacts({
+    model: {
+      source: 'https://example.com/download?file=model-a.gguf',
+      cacheId: 'model-a',
+    },
+  }), {
+    cacheDir: './models',
+  })
+
+  expect(nodeLlamaCppMocks.resolveModelFile).toHaveBeenCalledWith(
+    'https://example.com/download?file=model-a.gguf',
+    expect.objectContaining({
+      directory: expect.stringMatching(artifactDirectoryPattern('model-a')),
+    }),
+  )
+})
+
+test('normalizes explicit Hugging Face file artifacts before resolving', async () => {
+  await resolveLlamaCppArtifacts(llamaCppArtifacts({
+    model: {
+      source: 'hf:unsloth/gemma-4-E4B-it-GGUF/mmproj-BF16.gguf?download=true',
+      resolve: {
+        endpoints: { huggingFace: 'https://hf-mirror.example/' },
+      },
+    },
+  }), {
+    cacheDir: './models',
+  })
+
+  expect(nodeLlamaCppMocks.resolveModelFile).toHaveBeenCalledWith(
+    'hf:unsloth/gemma-4-E4B-it-GGUF/mmproj-BF16.gguf',
+    expect.objectContaining({
+      directory: expect.stringMatching(artifactDirectoryPattern('mmproj-bf16-gguf')),
+      endpoints: { huggingFace: 'https://hf-mirror.example/' },
+    }),
+  )
+})
+
+test('normalizes Windows separators in explicit Hugging Face file artifacts', async () => {
+  await resolveLlamaCppArtifacts(llamaCppArtifacts({
+    model: {
+      source: String.raw`hf:unsloth\gemma-4-E4B-it-GGUF\mmproj-BF16.gguf`,
+    },
+  }), {
+    cacheDir: './models',
+  })
+
+  expect(nodeLlamaCppMocks.resolveModelFile).toHaveBeenCalledWith(
+    'hf:unsloth/gemma-4-E4B-it-GGUF/mmproj-BF16.gguf',
+    expect.objectContaining({
+      directory: expect.stringMatching(artifactDirectoryPattern('mmproj-bf16-gguf')),
+    }),
+  )
+})
+
+test('recovers explicit Hugging Face file artifacts that were resolved as Windows paths', async () => {
+  await resolveLlamaCppArtifacts(llamaCppArtifacts({
+    model: {
+      source: String.raw`D:\Dev\AI\agent-playground\hf:unsloth\gemma-4-E4B-it-GGUF\mmproj-BF16.gguf`,
+    },
+    mmproj: {
+      source: 'hf:unsloth/gemma-4-E4B-it-GGUF/mmproj-BF16.gguf',
+    },
+  }), {
+    cacheDir: './models',
+  })
+
+  const firstDirectory = nodeLlamaCppMocks.resolveModelFile.mock.calls[0]?.[1]?.directory
+  const secondDirectory = nodeLlamaCppMocks.resolveModelFile.mock.calls[1]?.[1]?.directory
+
+  expect(firstDirectory).toEqual(expect.stringMatching(artifactDirectoryPattern('mmproj-bf16-gguf')))
+  expect(secondDirectory).toBe(firstDirectory)
+  expect(nodeLlamaCppMocks.resolveModelFile).toHaveBeenNthCalledWith(
+    1,
+    'hf:unsloth/gemma-4-E4B-it-GGUF/mmproj-BF16.gguf',
+    expect.objectContaining({
+      directory: firstDirectory,
+    }),
+  )
+})
+
+test('propagates llama.cpp artifact resolution failures', async () => {
+  nodeLlamaCppMocks.resolveModelFile.mockRejectedValueOnce(new Error('download failed'))
+
+  await expect(resolveLlamaCppArtifacts(llamaCppArtifacts({
+    model: { source: 'broken.gguf' },
+  }))).rejects.toThrow('download failed')
+})
+
 test('createModelRegistry rejects duplicate ids and aliases', async () => {
   await expect(createModelRegistry({
     models: [
-      { id: 'local', source: 'a.gguf' },
-      { id: 'other', source: 'b.gguf', aliases: ['local'] },
+      nodeLlamaCppModel({ id: 'local', artifacts: testArtifacts('a.gguf') }),
+      nodeLlamaCppModel({ id: 'other', aliases: ['local'], artifacts: testArtifacts('b.gguf') }),
     ],
   })).rejects.toThrow('Duplicate model id or alias "local"')
 })
 
-test('createModelRegistry resolves sources and lazy-loads models by alias', async () => {
+test('createModelRegistry resolves artifacts and lazy-loads node-llama-cpp models by alias', async () => {
   const registry = await createModelRegistry({
     cacheDir: './models',
     models: [
-      {
+      nodeLlamaCppModel({
         id: 'local',
-        source: 'hf:user/model:Q4_K_M',
         aliases: ['alias'],
-      },
+        artifacts: testArtifacts('hf:user/model:Q4_K_M'),
+      }),
     ],
   })
 
-  expect(nodeLlamaCppMocks.resolveModelFile).toHaveBeenCalledTimes(1)
+  expect(nodeLlamaCppMocks.resolveModelFile).not.toHaveBeenCalled()
   expect(nodeLlamaCppMocks.getLlama).not.toHaveBeenCalled()
 
   const model = await registry.getModel('alias')
   expect(model).toBeDefined()
+  expect(nodeLlamaCppMocks.resolveModelFile).toHaveBeenCalledTimes(1)
   expect(nodeLlamaCppMocks.getLlama).toHaveBeenCalledTimes(1)
   expect(nodeLlamaCppMocks.loadModel).toHaveBeenCalledWith({
-    modelPath: './models/hf:user/model:Q4_K_M',
+    modelPath: expect.stringMatching(modelArtifactPathPattern('model-q4-k-m', 'hf:user/model:Q4_K_M')),
   })
 
   const result = await model?.completeChat(gatewayChatRequest({ model: 'alias' }))
-  expect(result?.content).toBe('response from ./models/hf:user/model:Q4_K_M')
+  expect(result?.content).toEqual(expect.stringMatching(/^response from .*hf:user\/model:Q4_K_M$/))
 })
 
-test('createModelRegistry supports mixed node-llama-cpp shorthand and backend factory entries', async () => {
+test('node-llama-cpp model options own llama runtime options', async () => {
+  const llamaOptions = { gpu: false }
+  const registry = await createModelRegistry({
+    models: [
+      nodeLlamaCppModel({
+        id: 'local',
+        artifacts: testArtifacts('model.gguf'),
+        llamaOptions,
+      }),
+    ],
+  })
+
+  await registry.getModel('local')
+
+  expect(nodeLlamaCppMocks.getLlama).toHaveBeenCalledWith(llamaOptions)
+})
+
+test('createModelRegistry supports mixed node-llama-cpp and backend factory entries', async () => {
   const registry = await createModelRegistry({
     cacheDir: './models',
     models: [
       nodeLlamaCppModel({
         id: 'text',
-        source: 'text.gguf',
+        artifacts: testArtifacts('text.gguf'),
       }),
       llamaCppServerModel({
         mode: 'remote',
@@ -758,15 +924,19 @@ test('createModelRegistry supports mixed node-llama-cpp shorthand and backend fa
       },
     },
   ])
-  expect(nodeLlamaCppMocks.resolveModelFile).toHaveBeenCalledWith('text.gguf', expect.objectContaining({
-    directory: './models',
-  }))
+  expect(nodeLlamaCppMocks.resolveModelFile).not.toHaveBeenCalled()
   expect(await registry.getModel('vision-alias')).toBeDefined()
+  expect(nodeLlamaCppMocks.resolveModelFile).not.toHaveBeenCalled()
+
+  expect(await registry.getModel('text')).toBeDefined()
+  expect(nodeLlamaCppMocks.resolveModelFile).toHaveBeenCalledWith('text.gguf', expect.objectContaining({
+    directory: expect.stringMatching(artifactDirectoryPattern('text-gguf')),
+  }))
 })
 
 test('createModelRegistry combines concurrent first loads for the same model', async () => {
   const registry = await createModelRegistry({
-    models: [{ id: 'local', source: 'model.gguf' }],
+    models: [nodeLlamaCppModel({ id: 'local', artifacts: testArtifacts('model.gguf') })],
   })
 
   const [first, second] = await Promise.all([
@@ -783,8 +953,8 @@ test('registry-loaded models serialize same-model generation and allow different
   nodeLlamaCppMocks.promptDelayMs = 20
   const registry = await createModelRegistry({
     models: [
-      { id: 'first', source: 'hf:user/first:Q4_K_M' },
-      { id: 'second', source: 'hf:user/second:Q4_K_M' },
+      nodeLlamaCppModel({ id: 'first', artifacts: testArtifacts('hf:user/first:Q4_K_M') }),
+      nodeLlamaCppModel({ id: 'second', artifacts: testArtifacts('hf:user/second:Q4_K_M') }),
     ],
   })
 
@@ -806,7 +976,7 @@ test('registry-loaded models serialize same-model generation and allow different
 
 test('model registry dispose releases loaded model resources', async () => {
   const registry = await createModelRegistry({
-    models: [{ id: 'local', source: 'model.gguf' }],
+    models: [nodeLlamaCppModel({ id: 'local', artifacts: testArtifacts('model.gguf') })],
   })
 
   await registry.getModel('local')
@@ -969,12 +1139,15 @@ test('managed llama-server backend starts a private process and disposes it', as
   vi.stubGlobal('fetch', fetchImpl)
 
   const registry = await createModelRegistry({
+    cacheDir: './models',
     models: [
       llamaCppServerModel({
         id: 'managed',
         binaryPath: 'llama-server.exe',
-        modelPath: 'model.gguf',
-        mmprojPath: 'mmproj.gguf',
+        artifacts: llamaCppArtifacts({
+          model: { source: 'model.gguf' },
+          mmproj: { source: 'mmproj.gguf' },
+        }),
         args: ['--ctx-size', '8192'],
         port: 3456,
         startupTimeoutMs: 1_000,
@@ -992,9 +1165,9 @@ test('managed llama-server backend starts a private process and disposes it', as
       '--port',
       '3456',
       '-m',
-      'model.gguf',
+      expect.stringMatching(modelArtifactPathPattern('model-gguf', 'model.gguf')),
       '--mmproj',
-      'mmproj.gguf',
+      expect.stringMatching(modelArtifactPathPattern('mmproj-gguf', 'mmproj.gguf')),
       '--api-key',
       'secret',
       '--ctx-size',
@@ -1012,6 +1185,43 @@ test('managed llama-server backend starts a private process and disposes it', as
 
   await registry.dispose?.()
   expect(child.kill).toHaveBeenCalled()
+})
+
+test('managed llama-server backend omits mmproj when no mmproj artifact is declared', async () => {
+  const child = childProcessMocks.createProcess()
+  childProcessMocks.spawn.mockReturnValue(child)
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ status: 'ok' })))
+
+  const registry = await createModelRegistry({
+    cacheDir: './models',
+    models: [
+      llamaCppServerModel({
+        id: 'managed',
+        binaryPath: 'llama-server.exe',
+        artifacts: testArtifacts('model.gguf'),
+        port: 3456,
+        startupTimeoutMs: 1_000,
+        preload: true,
+      }),
+    ],
+  })
+
+  expect(childProcessMocks.spawn).toHaveBeenCalledWith(
+    'llama-server.exe',
+    [
+      '--host',
+      '127.0.0.1',
+      '--port',
+      '3456',
+      '-m',
+      expect.stringMatching(modelArtifactPathPattern('model-gguf', 'model.gguf')),
+    ],
+    expect.objectContaining({
+      shell: false,
+    }),
+  )
+
+  await registry.dispose?.()
 })
 
 test('binds the same protocol handlers through a Hono app', async () => {
@@ -1429,6 +1639,28 @@ function functionTool(name: string) {
       },
     },
   }
+}
+
+function testArtifacts(source: string) {
+  return llamaCppArtifacts({
+    model: { source },
+  })
+}
+
+function artifactDirectoryPattern(readablePrefix: string): RegExp {
+  const separator = String.raw`[\\/]`
+  return new RegExp(`^(?:\\.${separator})?models${separator}artifacts${separator}${escapeRegex(readablePrefix)}-[a-f0-9]{16}$`)
+}
+
+function modelArtifactPathPattern(readablePrefix: string, source: string): RegExp {
+  const separator = String.raw`[\\/]`
+  return new RegExp(
+    `^(?:\\.${separator})?models${separator}artifacts${separator}${escapeRegex(readablePrefix)}-[a-f0-9]{16}${separator}${escapeRegex(source)}$`,
+  )
+}
+
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
 function parseSseEvents(text: string): string[] {
