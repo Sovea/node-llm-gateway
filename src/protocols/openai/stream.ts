@@ -2,8 +2,10 @@ import type {
   GatewayChatRequest,
   GatewayCore,
   GatewayFinishReason,
+  GatewayUsage,
   JsonObject,
 } from '../../types'
+import { formatUsage } from './response'
 import { formatToolCall } from './response'
 import { createId, nowSeconds } from './utils'
 
@@ -14,6 +16,8 @@ export async function streamChatCompletion(core: GatewayCore, request: GatewayCh
   const created = nowSeconds()
   const events = await core.streamChat(request)
   let finished = false
+  let finalUsage: GatewayUsage | undefined
+  const includeUsage = request.streamOptions.includeUsage
 
   const body = new ReadableStream<Uint8Array>({
     async start(controller) {
@@ -22,7 +26,7 @@ export async function streamChatCompletion(core: GatewayCore, request: GatewayCh
       }
 
       try {
-        send(formatChunk({ id, created, model: request.model, delta: { role: 'assistant' }, finishReason: null }))
+        send(formatChunk({ id, created, model: request.model, delta: { role: 'assistant' }, finishReason: null, usage: includeUsage ? null : undefined }))
 
         for await (const event of events) {
           if (request.signal?.aborted) {
@@ -30,7 +34,7 @@ export async function streamChatCompletion(core: GatewayCore, request: GatewayCh
           }
 
           if (event.type === 'content_delta') {
-            send(formatChunk({ id, created, model: request.model, delta: { content: event.delta }, finishReason: null }))
+            send(formatChunk({ id, created, model: request.model, delta: { content: event.delta }, finishReason: null, usage: includeUsage ? null : undefined }))
             continue
           }
 
@@ -58,6 +62,7 @@ export async function streamChatCompletion(core: GatewayCore, request: GatewayCh
                 ],
               },
               finishReason: null,
+              usage: includeUsage ? null : undefined,
             }))
             continue
           }
@@ -76,24 +81,43 @@ export async function streamChatCompletion(core: GatewayCore, request: GatewayCh
                 ],
               },
               finishReason: null,
+              usage: includeUsage ? null : undefined,
             }))
             continue
           }
 
           if (event.type === 'finish') {
             finished = true
+            finalUsage = event.usage
             send(formatChunk({
               id,
               created,
               model: request.model,
               delta: {},
               finishReason: event.finishReason ?? 'stop',
+              usage: includeUsage ? null : undefined,
             }))
+            continue
+          }
+
+          if (event.type === 'usage') {
+            finalUsage = event.usage
           }
         }
 
         if (!finished && !request.signal?.aborted) {
-          send(formatChunk({ id, created, model: request.model, delta: {}, finishReason: 'stop' }))
+          send(formatChunk({ id, created, model: request.model, delta: {}, finishReason: 'stop', usage: includeUsage ? null : undefined }))
+        }
+
+        if (includeUsage) {
+          send({
+            id,
+            object: 'chat.completion.chunk',
+            created,
+            model: request.model,
+            choices: [],
+            usage: finalUsage ? formatUsage(finalUsage) : null,
+          })
         }
 
         controller.enqueue(encoder.encode('data: [DONE]\n\n'))
@@ -120,6 +144,7 @@ function formatChunk(options: {
   model: string
   delta: JsonObject
   finishReason: GatewayFinishReason | null
+  usage?: GatewayUsage | null
 }): JsonObject {
   return {
     id: options.id,
@@ -130,8 +155,10 @@ function formatChunk(options: {
       {
         index: 0,
         delta: options.delta,
+        logprobs: null,
         finish_reason: options.finishReason,
       },
     ],
+    ...(options.usage !== undefined ? { usage: options.usage === null ? null : formatUsage(options.usage) } : {}),
   }
 }

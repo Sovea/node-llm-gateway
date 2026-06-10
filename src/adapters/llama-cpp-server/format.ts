@@ -38,9 +38,17 @@ export function formatChatResult(value: unknown): GatewayChatResult {
 
   return {
     content: typeof message.content === 'string' || message.content === null ? message.content : null,
+    refusal: typeof message.refusal === 'string' || message.refusal === null ? message.refusal : undefined,
+    annotations: Array.isArray(message.annotations)
+      ? message.annotations.filter(isObject)
+      : undefined,
+    logprobs: isObject(choice?.logprobs) || choice?.logprobs === null ? choice.logprobs : null,
     ...(toolCalls && toolCalls.length > 0 ? { toolCalls } : {}),
     finishReason: normalizeFinishReason(choice?.finish_reason, toolCalls),
     usage: parseUsage(value.usage),
+    systemFingerprint: typeof value.system_fingerprint === 'string' ? value.system_fingerprint : undefined,
+    serviceTier: typeof value.service_tier === 'string' ? value.service_tier : undefined,
+    moderation: isObject(value.moderation) ? value.moderation : undefined,
   }
 }
 
@@ -89,7 +97,14 @@ export function getRequestInputModalities(request: GatewayChatRequest): GatewayI
     }
 
     for (const part of message.content) {
-      modalities.add(part.type)
+      if (part.type === 'image' || part.type === 'audio' || part.type === 'file') {
+        modalities.add(part.type)
+        continue
+      }
+
+      if (part.type === 'text') {
+        modalities.add('text')
+      }
     }
   }
 
@@ -151,19 +166,32 @@ function formatContentPart(part: GatewayContentPart): JsonObject {
       type: 'input_audio',
       input_audio: {
         ...(part.audio.data ? { data: part.audio.data } : {}),
-        ...(part.audio.url ? { url: part.audio.url } : {}),
         ...(part.audio.format ? { format: part.audio.format } : {}),
       },
     }
   }
 
+  if (part.type === 'file') {
+    return {
+      type: 'file',
+      file: {
+        ...(part.file.data ? { file_data: part.file.data } : {}),
+        ...(part.file.id ? { file_id: part.file.id } : {}),
+        ...(part.file.filename ? { filename: part.file.filename } : {}),
+      },
+    }
+  }
+
+  if (part.type === 'refusal') {
+    return {
+      type: 'refusal',
+      refusal: part.refusal,
+    }
+  }
+
   return {
-    type: 'input_video',
-    input_video: {
-      ...(part.video.data ? { data: part.video.data } : {}),
-      ...(part.video.url ? { url: part.video.url } : {}),
-      ...(part.video.mimeType ? { mime_type: part.video.mimeType } : {}),
-    },
+    type: 'text',
+    text: '',
   }
 }
 
@@ -221,6 +249,17 @@ function* parseSseBlock(block: string): Iterable<GatewayChatStreamEvent> {
       finishReason: normalizeFinishReason(choice.finish_reason),
       usage: parseUsage(value.usage),
     }
+    return
+  }
+
+  if (Array.isArray(value.choices) && value.choices.length === 0) {
+    const usage = parseUsage(value.usage)
+    if (usage) {
+      yield {
+        type: 'usage',
+        usage,
+      }
+    }
   }
 }
 
@@ -259,15 +298,21 @@ function normalizeFinishReason(value: unknown, toolCalls: readonly unknown[] | u
     return 'tool_calls'
   }
 
-  if (value === 'length') {
-    return 'length'
+  if (value === 'stop'
+    || value === 'length'
+    || value === 'content_filter'
+    || value === 'function_call') {
+    return value
   }
 
-  if (value === 'error') {
-    return 'error'
+  if (value === undefined || value === null) {
+    return 'stop'
   }
 
-  return 'stop'
+  throw new GatewayError(`llama-server returned unsupported finish_reason: ${String(value)}`, {
+    status: 502,
+    code: 'invalid_backend_response',
+  })
 }
 
 function parseUsage(value: unknown): GatewayUsage | undefined {
@@ -279,6 +324,8 @@ function parseUsage(value: unknown): GatewayUsage | undefined {
     promptTokens: typeof value.prompt_tokens === 'number' ? value.prompt_tokens : undefined,
     completionTokens: typeof value.completion_tokens === 'number' ? value.completion_tokens : undefined,
     totalTokens: typeof value.total_tokens === 'number' ? value.total_tokens : undefined,
+    promptTokensDetails: isObject(value.prompt_tokens_details) ? value.prompt_tokens_details : undefined,
+    completionTokensDetails: isObject(value.completion_tokens_details) ? value.completion_tokens_details : undefined,
   }
 }
 
@@ -292,7 +339,7 @@ function getFirstChoice(value: JsonObject): JsonObject | undefined {
 }
 
 function isInputModality(value: unknown): value is GatewayInputModality {
-  return value === 'text' || value === 'image' || value === 'audio' || value === 'video'
+  return value === 'text' || value === 'image' || value === 'audio' || value === 'file'
 }
 
 function toDataUrl(data: string | undefined, mimeType: string | undefined): string | undefined {

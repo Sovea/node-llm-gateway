@@ -23,11 +23,17 @@ export function formatChatCompletion(request: GatewayChatRequest, result: Gatewa
         message: {
           role: 'assistant',
           content: result.content ?? null,
+          refusal: result.refusal ?? null,
+          annotations: result.annotations ?? [],
           ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
         },
+        logprobs: result.logprobs ?? null,
         finish_reason: finishReason,
       },
     ],
+    ...(result.systemFingerprint ? { system_fingerprint: result.systemFingerprint } : {}),
+    ...(result.serviceTier ? { service_tier: result.serviceTier } : {}),
+    ...(result.moderation ? { moderation: result.moderation } : {}),
     ...(result.usage ? { usage: formatUsage(result.usage) } : {}),
   }
 }
@@ -47,18 +53,28 @@ function normalizeToolCalls(toolCalls: GatewayToolCall[] | undefined): JsonObjec
   return (toolCalls ?? []).map(formatToolCall)
 }
 
-function normalizeFinishReason(reason: GatewayFinishReason | undefined, toolCalls: readonly unknown[]): GatewayFinishReason {
-  if (reason) {
+export function normalizeFinishReason(reason: GatewayFinishReason | undefined, toolCalls: readonly unknown[]): GatewayFinishReason {
+  if (reason && isOpenAIFinishReason(reason)) {
     return reason
   }
 
   return toolCalls.length > 0 ? 'tool_calls' : 'stop'
 }
 
-function formatUsage(usage: GatewayUsage): JsonObject {
+export function formatUsage(usage: GatewayUsage): JsonObject {
   return {
     prompt_tokens: usage.promptTokens ?? 0,
     completion_tokens: usage.completionTokens ?? 0,
     total_tokens: usage.totalTokens ?? ((usage.promptTokens ?? 0) + (usage.completionTokens ?? 0)),
+    ...(usage.promptTokensDetails ? { prompt_tokens_details: usage.promptTokensDetails } : {}),
+    ...(usage.completionTokensDetails ? { completion_tokens_details: usage.completionTokensDetails } : {}),
   }
+}
+
+function isOpenAIFinishReason(value: string): value is GatewayFinishReason {
+  return value === 'stop'
+    || value === 'length'
+    || value === 'tool_calls'
+    || value === 'content_filter'
+    || value === 'function_call'
 }

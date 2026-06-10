@@ -1,4 +1,3 @@
-import { validateJsonSchemaSubset } from '../../schema'
 import type { GatewayResponseFormat } from '../../types'
 import { openAIError } from './errors'
 import { functionNamePattern, isObject } from './utils'
@@ -16,8 +15,12 @@ export function parseResponseFormat(value: unknown): { value: GatewayResponseFor
     return { value: { type: 'text', raw: value } }
   }
 
+  if (value.type === 'json_object') {
+    return { value: { type: 'json_object', raw: value } }
+  }
+
   if (value.type !== 'json_schema') {
-    return { value: { type: 'text' }, error: openAIError('Only response_format.type "json_schema" is supported by the MVP', 400) }
+    return { value: { type: 'text' }, error: openAIError('response_format.type must be "text", "json_object", or "json_schema"', 400) }
   }
 
   if (!isObject(value.json_schema)) {
@@ -29,18 +32,19 @@ export function parseResponseFormat(value: unknown): { value: GatewayResponseFor
     return { value: { type: 'text' }, error: openAIError('response_format.json_schema.name is invalid', 400) }
   }
 
-  if (!isObject(jsonSchema.schema)) {
+  if (jsonSchema.description !== undefined && typeof jsonSchema.description !== 'string') {
+    return { value: { type: 'text' }, error: openAIError('response_format.json_schema.description must be a string', 400) }
+  }
+
+  if (jsonSchema.strict !== undefined && typeof jsonSchema.strict !== 'boolean') {
+    return { value: { type: 'text' }, error: openAIError('response_format.json_schema.strict must be a boolean', 400) }
+  }
+
+  if (jsonSchema.schema !== undefined && !isObject(jsonSchema.schema)) {
     return { value: { type: 'text' }, error: openAIError('response_format.json_schema.schema must be an object', 400) }
   }
 
   const strict = jsonSchema.strict === true
-  const errors = validateJsonSchemaSubset(jsonSchema.schema, {
-    strict,
-    location: 'response_format.json_schema.schema',
-  })
-  if (errors.length > 0) {
-    return { value: { type: 'text' }, error: openAIError(errors.join('; '), 400) }
-  }
 
   return {
     value: {
@@ -48,7 +52,7 @@ export function parseResponseFormat(value: unknown): { value: GatewayResponseFor
       jsonSchema: {
         name: jsonSchema.name,
         description: typeof jsonSchema.description === 'string' ? jsonSchema.description : undefined,
-        schema: jsonSchema.schema,
+        schema: isObject(jsonSchema.schema) ? jsonSchema.schema : {},
         strict,
       },
       raw: value,

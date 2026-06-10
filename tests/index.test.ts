@@ -268,12 +268,51 @@ test('returns a non-streaming OpenAI-compatible chat completion', async () => {
   expect(body.choices[0].message).toMatchObject({
     role: 'assistant',
     content: 'Hello from local model',
+    refusal: null,
+    annotations: [],
   })
+  expect(body.choices[0].logprobs).toBeNull()
   expect(body.choices[0].finish_reason).toBe('stop')
   expect(body.usage).toEqual({
     prompt_tokens: 3,
     completion_tokens: 4,
     total_tokens: 7,
+  })
+})
+
+test('passes supported OpenAI sampling options to the model request', async () => {
+  let seenRequest: GatewayChatRequest | undefined
+  const gateway = createGateway({
+    protocols: ['openai'],
+    modelRegistry: testModelRegistry({
+      'local-llama': {
+        async completeChat(request) {
+          seenRequest = request
+          return { content: 'ok' }
+        },
+      },
+    }),
+  })
+
+  const response = await gateway.fetch('/v1/chat/completions', jsonRequest({
+    model: 'local-llama',
+    messages: [{ role: 'user', content: 'Say hello' }],
+    temperature: 0.7,
+    top_p: 0.9,
+    stop: ['END'],
+    presence_penalty: 0.2,
+    frequency_penalty: 0.3,
+    seed: 123,
+  }))
+
+  expect(response.status).toBe(200)
+  expect(seenRequest).toMatchObject({
+    temperature: 0.7,
+    topP: 0.9,
+    stop: ['END'],
+    presencePenalty: 0.2,
+    frequencyPenalty: 0.3,
+    seed: 123,
   })
 })
 
@@ -324,17 +363,57 @@ test('passes Structured Outputs response_format to the model', async () => {
   })
 })
 
-test('rejects unsupported strict Structured Outputs schemas before model invocation', async () => {
-  let invoked = false
+test('passes JSON object response_format to the model', async () => {
+  let seenRequest: GatewayChatRequest | undefined
   const gateway = createGateway({
     protocols: ['openai'],
     modelRegistry: testModelRegistry({
       'local-llama': {
-        async completeChat() {
-          invoked = true
-          return { content: null }
+        async completeChat(request) {
+          seenRequest = request
+          return {
+            content: '{"answer":"yes"}',
+            finishReason: 'stop',
+          }
         },
       },
+    }),
+  })
+
+  const response = await gateway.fetch('/v1/chat/completions', jsonRequest({
+    model: 'local-llama',
+    messages: [{ role: 'user', content: 'Return JSON' }],
+    response_format: { type: 'json_object' },
+  }))
+
+  expect(response.status).toBe(200)
+  expect(seenRequest?.responseFormat).toMatchObject({
+    type: 'json_object',
+  })
+})
+
+test('rejects unsupported strict Structured Outputs schemas before model invocation', async () => {
+  const promptWithMeta = vi.fn()
+  const gateway = createGateway({
+    protocols: ['openai'],
+    modelRegistry: testModelRegistry({
+      'local-llama': createNodeLlamaCppModel({
+        session: {
+          resetChatHistory() {},
+          getChatHistory() {
+            return []
+          },
+          setChatHistory() {},
+          promptWithMeta,
+          model: {
+            llama: {
+              async createGrammarForJsonSchema() {
+                throw new Error('grammar should not be created')
+              },
+            },
+          },
+        } as never,
+      }),
     }),
   })
 
@@ -358,7 +437,7 @@ test('rejects unsupported strict Structured Outputs schemas before model invocat
   }))
 
   expect(response.status).toBe(400)
-  expect(invoked).toBe(false)
+  expect(promptWithMeta).not.toHaveBeenCalled()
   const body = await response.json()
   expect(body.error.message).toContain('additionalProperties must be false')
 })
@@ -389,6 +468,83 @@ test('maps model GatewayError to OpenAI-compatible error responses', async () =>
     message: 'Unsupported request shape',
     type: 'invalid_request_error',
     code: 'unsupported_request',
+  })
+})
+
+test('rejects unsupported OpenAI options instead of silently ignoring them', async () => {
+  let invoked = false
+  const gateway = createGateway({
+    protocols: ['openai'],
+    modelRegistry: testModelRegistry({
+      local: {
+        async completeChat() {
+          invoked = true
+          return { content: 'not called' }
+        },
+      },
+    }),
+  })
+
+  const cases = [
+    { logprobs: true },
+    { top_logprobs: 2 },
+    { modalities: ['text', 'audio'] },
+    { audio: { format: 'mp3', voice: 'alloy' } },
+    { web_search_options: { search_context_size: 'low' } },
+    { prediction: { type: 'content', content: 'hello' } },
+    { tools: [{ type: 'custom', custom: { name: 'raw' } }] },
+    { tool_choice: { type: 'allowed_tools', allowed_tools: { mode: 'auto', tools: [] } } },
+  ]
+
+  for (const item of cases) {
+    const response = await gateway.fetch('/v1/chat/completions', jsonRequest({
+      model: 'local',
+      messages: [{ role: 'user', content: 'hello' }],
+      ...item,
+    }))
+    expect(response.status).toBe(400)
+    const body = await response.json()
+    expect(body.error.code).toBe('unsupported_request')
+  }
+
+  expect(invoked).toBe(false)
+})
+
+test('accepts local no-op OpenAI platform fields', async () => {
+  let seenRequest: GatewayChatRequest | undefined
+  const gateway = createGateway({
+    protocols: ['openai'],
+    modelRegistry: testModelRegistry({
+      local: {
+        async completeChat(request) {
+          seenRequest = request
+          return { content: 'ok' }
+        },
+      },
+    }),
+  })
+
+  const response = await gateway.fetch('/v1/chat/completions', jsonRequest({
+    model: 'local',
+    messages: [{ role: 'user', content: 'hello' }],
+    metadata: { trace: 'abc' },
+    store: false,
+    user: 'user-1',
+    safety_identifier: 'safe-user-1',
+    prompt_cache_key: 'prompt-key',
+    prompt_cache_retention: '24h',
+    service_tier: 'default',
+  }))
+
+  expect(response.status).toBe(200)
+  expect(seenRequest?.noopOptions).toMatchObject({
+    metadata: { trace: 'abc' },
+    store: false,
+    user: 'user-1',
+    safetyIdentifier: 'safe-user-1',
+    promptCacheKey: 'prompt-key',
+    promptCacheRetention: '24h',
+    serviceTier: 'default',
   })
 })
 
@@ -519,6 +675,53 @@ test('streams OpenAI-compatible content and tool call chunks', async () => {
   expect(chunks.at(-1).choices[0].finish_reason).toBe('tool_calls')
 })
 
+test('streams OpenAI-compatible usage chunks when requested', async () => {
+  const model: GatewayModel = {
+    async completeChat() {
+      throw new Error('streaming path should use streamChat')
+    },
+    async *streamChat() {
+      yield { type: 'content_delta', delta: 'Hello' }
+      yield {
+        type: 'finish',
+        finishReason: 'stop',
+        usage: {
+          promptTokens: 2,
+          completionTokens: 1,
+          totalTokens: 3,
+        },
+      }
+    },
+  }
+
+  const gateway = createGateway({
+    protocols: ['openai'],
+    modelRegistry: testModelRegistry({
+      'local-llama': model,
+    }),
+  })
+
+  const response = await gateway.fetch('/v1/chat/completions', jsonRequest({
+    model: 'local-llama',
+    stream: true,
+    stream_options: { include_usage: true },
+    messages: [{ role: 'user', content: 'hello' }],
+  }))
+
+  expect(response.status).toBe(200)
+  const events = parseSseEvents(await response.text())
+  const chunks = events.slice(0, -1).map((event) => JSON.parse(event))
+  expect(chunks.slice(0, -1).every((chunk) => chunk.usage === null)).toBe(true)
+  expect(chunks.at(-1)).toMatchObject({
+    choices: [],
+    usage: {
+      prompt_tokens: 2,
+      completion_tokens: 1,
+      total_tokens: 3,
+    },
+  })
+})
+
 test('routes OpenAI requests by registry model id and alias', async () => {
   const seenModels: string[] = []
   const gateway = createGateway({
@@ -605,6 +808,7 @@ test('parses OpenAI multimodal content parts into gateway content parts', async 
           { type: 'text', text: 'Describe this' },
           { type: 'image_url', image_url: { url: 'data:image/png;base64,abc', detail: 'low' } },
           { type: 'input_audio', input_audio: { data: 'audiobytes', format: 'wav' } },
+          { type: 'file', file: { file_data: 'filebytes', filename: 'note.txt' } },
         ],
       },
     ],
@@ -627,6 +831,96 @@ test('parses OpenAI multimodal content parts into gateway content parts', async 
       data: 'audiobytes',
       format: 'wav',
     },
+  })
+  expect(content?.[3]).toMatchObject({
+    type: 'file',
+    file: {
+      data: 'filebytes',
+      filename: 'note.txt',
+    },
+  })
+})
+
+test('validates OpenAI message roles and content part shapes', async () => {
+  let invoked = false
+  const gateway = createGateway({
+    protocols: ['openai'],
+    modelRegistry: testModelRegistry({
+      local: {
+        async completeChat() {
+          invoked = true
+          return { content: 'not called' }
+        },
+      },
+    }),
+  })
+
+  const cases = [
+    {
+      messages: [{ role: 'system', content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,abc' } }] }],
+      message: 'type must be "text"',
+    },
+    {
+      messages: [{ role: 'tool', content: 'tool output' }],
+      message: 'tool_call_id is required',
+    },
+    {
+      messages: [{ role: 'user', content: [{ type: 'input_audio', input_audio: { data: 'abc', format: 'flac' } }] }],
+      message: 'input_audio.format',
+    },
+    {
+      messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,abc', detail: 'medium' } }] }],
+      message: 'image_url.detail',
+    },
+    {
+      messages: [{
+        role: 'assistant',
+        tool_calls: [{ id: 'call_bad', type: 'custom', custom: { name: 'x', input: 'y' } }],
+      }],
+      message: 'custom tool calls are not supported',
+    },
+  ]
+
+  for (const item of cases) {
+    const response = await gateway.fetch('/v1/chat/completions', jsonRequest({
+      model: 'local',
+      messages: item.messages,
+    }))
+    expect(response.status).toBe(400)
+    const body = await response.json()
+    expect(body.error.message).toContain(item.message)
+  }
+
+  expect(invoked).toBe(false)
+})
+
+test('accepts deprecated OpenAI function role messages', async () => {
+  let seenRequest: GatewayChatRequest | undefined
+  const gateway = createGateway({
+    protocols: ['openai'],
+    modelRegistry: testModelRegistry({
+      local: {
+        async completeChat(request) {
+          seenRequest = request
+          return { content: 'ok' }
+        },
+      },
+    }),
+  })
+
+  const response = await gateway.fetch('/v1/chat/completions', jsonRequest({
+    model: 'local',
+    messages: [
+      { role: 'user', content: 'call a function' },
+      { role: 'function', name: 'get_weather', content: '{"forecast":"sunny"}' },
+    ],
+  }))
+
+  expect(response.status).toBe(200)
+  expect(seenRequest?.messages[1]).toMatchObject({
+    role: 'function',
+    name: 'get_weather',
+    content: '{"forecast":"sunny"}',
   })
 })
 
@@ -1041,6 +1335,8 @@ test('remote llama-server backend maps non-streaming requests and responses', as
           message: {
             role: 'assistant',
             content: null,
+            refusal: null,
+            annotations: [{ type: 'url_citation', url_citation: { url: 'https://example.com' } }],
             tool_calls: [
               {
                 id: 'call_weather',
@@ -1052,13 +1348,22 @@ test('remote llama-server backend maps non-streaming requests and responses', as
               },
             ],
           },
+          logprobs: null,
           finish_reason: 'tool_calls',
         },
       ],
+      system_fingerprint: 'fp_test',
+      service_tier: 'default',
       usage: {
         prompt_tokens: 5,
         completion_tokens: 2,
         total_tokens: 7,
+        prompt_tokens_details: {
+          cached_tokens: 1,
+        },
+        completion_tokens_details: {
+          reasoning_tokens: 0,
+        },
       },
     })
   }) as typeof fetch
@@ -1102,7 +1407,13 @@ test('remote llama-server backend maps non-streaming requests and responses', as
   const body = await response.json()
   expect(body.choices[0].finish_reason).toBe('tool_calls')
   expect(body.choices[0].message.tool_calls[0].id).toBe('call_weather')
+  expect(body.choices[0].message.annotations).toEqual([{ type: 'url_citation', url_citation: { url: 'https://example.com' } }])
+  expect(body.choices[0].logprobs).toBeNull()
+  expect(body.system_fingerprint).toBe('fp_test')
+  expect(body.service_tier).toBe('default')
   expect(body.usage.total_tokens).toBe(7)
+  expect(body.usage.prompt_tokens_details.cached_tokens).toBe(1)
+  expect(body.usage.completion_tokens_details.reasoning_tokens).toBe(0)
 
   expect(seenRequests[0]?.input).toBe('http://llama-server/v1/chat/completions')
   expect(new Headers(seenRequests[0]?.init.headers).get('authorization')).toBe('Bearer secret')
@@ -1122,6 +1433,7 @@ test('remote llama-server backend streams SSE chunks as gateway stream events', 
         controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"Hel"},"finish_reason":null}]}\n\n'))
         controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"lo"},"finish_reason":null}]}\n\n'))
         controller.enqueue(encoder.encode('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'))
+        controller.enqueue(encoder.encode('data: {"choices":[],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}\n\n'))
         controller.enqueue(encoder.encode('data: [DONE]\n\n'))
         controller.close()
       },
@@ -1155,6 +1467,14 @@ test('remote llama-server backend streams SSE chunks as gateway stream events', 
     { type: 'content_delta', delta: 'Hel' },
     { type: 'content_delta', delta: 'lo' },
     { type: 'finish', finishReason: 'stop', usage: undefined },
+    {
+      type: 'usage',
+      usage: {
+        promptTokens: 2,
+        completionTokens: 1,
+        totalTokens: 3,
+      },
+    },
   ])
   const upstreamBody = JSON.parse(String(fetchImpl.mock.calls[0]?.[1]?.body))
   expect(upstreamBody.stream).toBe(true)
@@ -1631,7 +1951,15 @@ test('served gateway shutdown hook disposes resources and exits with the signal 
 test('adapts a node-llama-cpp chat session to GatewayModel', async () => {
   let resetCount = 0
   let seenPrompt = ''
-  let seenMaxTokens: number | undefined
+  let seenOptions: {
+    maxTokens?: number
+    topP?: number
+    customStopTriggers?: string[]
+    repeatPenalty?: {
+      frequencyPenalty?: number
+      presencePenalty?: number
+    }
+  } | undefined
   let seenHistory: unknown
   const model = createNodeLlamaCppModel({
     session: {
@@ -1644,9 +1972,17 @@ test('adapts a node-llama-cpp chat session to GatewayModel', async () => {
       setChatHistory(history: unknown) {
         seenHistory = history
       },
-      async promptWithMeta(prompt: string, options: { maxTokens?: number }) {
+      async promptWithMeta(prompt: string, options: {
+        maxTokens?: number
+        topP?: number
+        customStopTriggers?: string[]
+        repeatPenalty?: {
+          frequencyPenalty?: number
+          presencePenalty?: number
+        }
+      }) {
         seenPrompt = prompt
-        seenMaxTokens = options.maxTokens
+        seenOptions = options
         return {
           response: ['Hello from llama'],
           responseText: 'Hello from llama',
@@ -1667,12 +2003,24 @@ test('adapts a node-llama-cpp chat session to GatewayModel', async () => {
   const result = await model.completeChat(gatewayChatRequest({
     messages: [{ role: 'user', content: 'Say hello', raw: {} }],
     maxTokens: 16,
+    topP: 0.9,
+    stop: ['END'],
+    frequencyPenalty: 0.2,
+    presencePenalty: 0.3,
   }))
 
   expect(resetCount).toBe(1)
   expect(seenHistory).toEqual([])
   expect(seenPrompt).toBe('Say hello')
-  expect(seenMaxTokens).toBe(16)
+  expect(seenOptions).toMatchObject({
+    maxTokens: 16,
+    topP: 0.9,
+    customStopTriggers: ['END'],
+    repeatPenalty: {
+      frequencyPenalty: 0.2,
+      presencePenalty: 0.3,
+    },
+  })
   expect(result).toMatchObject({
     content: 'Hello from llama',
     finishReason: 'stop',
@@ -2023,6 +2371,12 @@ function gatewayChatRequest(overrides: Partial<GatewayChatRequest> = {}): Gatewa
     tools: [],
     parallelToolCalls: true,
     responseFormat: { type: 'text' },
+    streamOptions: {
+      includeUsage: false,
+      includeObfuscation: false,
+    },
+    unsupportedOptions: {},
+    noopOptions: {},
     raw: {},
     ...overrides,
   }

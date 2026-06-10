@@ -70,7 +70,7 @@ export interface ModelInfo {
   capabilities?: GatewayModelCapabilities
 }
 
-export type GatewayInputModality = 'text' | 'image' | 'audio' | 'video'
+export type GatewayInputModality = 'text' | 'image' | 'audio' | 'file'
 export type GatewayOutputModality = 'text'
 export type GatewayModelFeature = 'streaming' | 'tool_calls' | 'structured_outputs'
 
@@ -80,7 +80,7 @@ export interface GatewayModelCapabilities {
   features: readonly GatewayModelFeature[]
 }
 
-export type GatewayMessageRole = 'system' | 'developer' | 'user' | 'assistant' | 'tool'
+export type GatewayMessageRole = 'system' | 'developer' | 'user' | 'assistant' | 'tool' | 'function'
 
 export type GatewayContentPart =
   | {
@@ -101,7 +101,6 @@ export type GatewayContentPart =
   | {
     type: 'audio'
     audio: {
-      url?: string
       data?: string
       format?: string
       mimeType?: string
@@ -109,14 +108,50 @@ export type GatewayContentPart =
     raw?: unknown
   }
   | {
-    type: 'video'
-    video: {
-      url?: string
+    type: 'file'
+    file: {
       data?: string
-      mimeType?: string
+      id?: string
+      filename?: string
     }
     raw?: unknown
   }
+  | {
+    type: 'refusal'
+    refusal: string
+    raw?: unknown
+  }
+
+export type GatewayChatLogprobs = JsonObject | null
+export type GatewayMessageAnnotation = JsonObject
+
+export interface GatewayStreamOptions {
+  includeUsage: boolean
+  includeObfuscation: boolean
+}
+
+export interface GatewayUnsupportedOptions {
+  logprobs?: boolean
+  topLogprobs?: number
+  outputModalities?: readonly string[]
+  audio?: JsonObject
+  webSearchOptions?: JsonObject
+  prediction?: JsonObject
+  moderation?: JsonObject
+  reasoningEffort?: string
+  verbosity?: string
+  logitBias?: JsonObject
+}
+
+export interface GatewayNoopOptions {
+  metadata?: JsonObject
+  store?: boolean
+  user?: string
+  safetyIdentifier?: string
+  promptCacheKey?: string
+  promptCacheRetention?: string
+  serviceTier?: string
+}
 
 export interface GatewayChatMessage {
   role: GatewayMessageRole
@@ -132,11 +167,19 @@ export interface GatewayChatRequest {
   messages: GatewayChatMessage[]
   stream: boolean
   temperature?: number
+  topP?: number
   maxTokens?: number
+  stop?: string | readonly string[]
+  presencePenalty?: number
+  frequencyPenalty?: number
+  seed?: number
   tools: GatewayFunctionTool[]
   toolChoice?: GatewayToolChoice
   parallelToolCalls: boolean
   responseFormat: GatewayResponseFormat
+  streamOptions: GatewayStreamOptions
+  unsupportedOptions: GatewayUnsupportedOptions
+  noopOptions: GatewayNoopOptions
   signal?: AbortSignal
   raw: unknown
 }
@@ -168,6 +211,10 @@ export type GatewayResponseFormat =
     raw?: unknown
   }
   | {
+    type: 'json_object'
+    raw: unknown
+  }
+  | {
     type: 'json_schema'
     jsonSchema: {
       name: string
@@ -180,9 +227,15 @@ export type GatewayResponseFormat =
 
 export interface GatewayChatResult {
   content?: string | null
+  refusal?: string | null
+  annotations?: GatewayMessageAnnotation[]
+  logprobs?: GatewayChatLogprobs
   toolCalls?: GatewayToolCall[]
   finishReason?: GatewayFinishReason
   usage?: GatewayUsage
+  systemFingerprint?: string
+  serviceTier?: string
+  moderation?: JsonObject
 }
 
 export type GatewayChatStreamEvent =
@@ -207,6 +260,10 @@ export type GatewayChatStreamEvent =
     finishReason?: GatewayFinishReason
     usage?: GatewayUsage
   }
+  | {
+    type: 'usage'
+    usage: GatewayUsage
+  }
 
 export interface GatewayToolCall {
   id?: string
@@ -217,12 +274,14 @@ export interface GatewayToolCall {
   }
 }
 
-export type GatewayFinishReason = 'stop' | 'length' | 'tool_calls' | 'error'
+export type GatewayFinishReason = 'stop' | 'length' | 'tool_calls' | 'content_filter' | 'function_call'
 
 export interface GatewayUsage {
   promptTokens?: number
   completionTokens?: number
   totalTokens?: number
+  promptTokensDetails?: JsonObject
+  completionTokensDetails?: JsonObject
 }
 
 export type JsonObject = Record<string, unknown>

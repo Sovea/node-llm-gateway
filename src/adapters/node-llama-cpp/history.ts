@@ -39,7 +39,7 @@ export function assertTextOnlyRequest(request: GatewayChatRequest): void {
       continue
     }
 
-    const unsupportedPart = message.content.find((part) => part.type !== 'text')
+    const unsupportedPart = message.content.find((part) => part.type !== 'text' && part.type !== 'refusal')
     if (unsupportedPart) {
       throw new GatewayError(
         `The node-llama-cpp adapter does not support ${unsupportedPart.type} input`,
@@ -97,6 +97,14 @@ function mapMessagesToChatHistory(messages: readonly GatewayChatRequest['message
       history.push({
         type: 'user',
         text: formatUnpairedToolMessage(message),
+      })
+      continue
+    }
+
+    if (message.role === 'function') {
+      history.push({
+        type: 'user',
+        text: formatFunctionMessage(message),
       })
     }
   }
@@ -230,6 +238,11 @@ function formatUnpairedToolMessage(message: GatewayChatRequest['messages'][numbe
   return `${label}: ${formatMessageContent(message.content)}`
 }
 
+function formatFunctionMessage(message: GatewayChatRequest['messages'][number]): string {
+  const label = message.name ? `Function result for ${message.name}` : 'Function result'
+  return `${label}: ${formatMessageContent(message.content)}`
+}
+
 function formatMessageContent(content: unknown): string {
   if (content === undefined || content === null) {
     return ''
@@ -253,6 +266,10 @@ function formatContentPart(part: unknown): string {
 
   if (typeof part.text === 'string') {
     return part.text
+  }
+
+  if (typeof part.refusal === 'string') {
+    return part.refusal
   }
 
   return JSON.stringify(part)

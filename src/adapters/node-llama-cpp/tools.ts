@@ -2,6 +2,7 @@ import type {
   ChatSessionModelFunctions,
   GbnfJsonSchema,
 } from 'node-llama-cpp'
+import { validateJsonSchemaSubset } from '../../schema'
 import type {
   GatewayChatRequest,
   GatewayChatResult,
@@ -62,10 +63,29 @@ export function selectCallableTools(request: GatewayChatRequest): GatewayFunctio
       })
     }
 
-    return [tool]
+    return [validateToolSchema(tool)]
   }
 
-  return request.tools
+  return request.tools.map(validateToolSchema)
+}
+
+function validateToolSchema(tool: GatewayFunctionTool): GatewayFunctionTool {
+  if (!tool.function.parameters) {
+    return tool
+  }
+
+  const errors = validateJsonSchemaSubset(tool.function.parameters, {
+    strict: tool.function.strict === true,
+    location: `tools.${tool.function.name}.function.parameters`,
+  })
+  if (errors.length > 0) {
+    throw new GatewayError(errors.join('; '), {
+      status: 400,
+      code: 'unsupported_request',
+    })
+  }
+
+  return tool
 }
 
 export function getStreamedToolCallId(state: CompletionState, index: number): string {

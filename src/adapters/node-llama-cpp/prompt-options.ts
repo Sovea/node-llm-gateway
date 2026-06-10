@@ -11,6 +11,17 @@ export function createBasePromptOptions(
     stopOnAbortSignal: true,
     ...(request.maxTokens !== undefined ? { maxTokens: request.maxTokens } : {}),
     ...(request.temperature !== undefined ? { temperature: request.temperature } : {}),
+    ...(request.topP !== undefined ? { topP: request.topP } : {}),
+    ...(request.seed !== undefined ? { seed: request.seed } : {}),
+    ...(request.stop !== undefined ? { customStopTriggers: Array.isArray(request.stop) ? request.stop : [request.stop] } : {}),
+    ...(request.frequencyPenalty !== undefined || request.presencePenalty !== undefined
+      ? {
+          repeatPenalty: {
+            frequencyPenalty: request.frequencyPenalty,
+            presencePenalty: request.presencePenalty,
+          },
+        }
+      : {}),
     ...(callbacks.onTextChunk ? { onTextChunk: callbacks.onTextChunk } : {}),
   }
 }
