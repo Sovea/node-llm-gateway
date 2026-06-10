@@ -36,7 +36,9 @@
   },
   "dependencies": {
     "@hono/node-server": "^2.0.4",
-    "hono": "^4.12.24"
+    "execa": "^9.6.1",
+    "hono": "^4.12.24",
+    "tree-kill": "^1.2.2"
   },
   "peerDependencies": {
     "node-llama-cpp": "^3.18.1"

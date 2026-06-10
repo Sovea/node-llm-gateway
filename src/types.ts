@@ -12,6 +12,8 @@ export interface CreateGatewayAppOptions extends CreateGatewayOptions {}
 export interface ServeGatewayOptions extends CreateGatewayOptions {
   port?: number
   hostname?: string
+  disposeModelRegistryOnClose?: boolean
+  shutdownHooks?: boolean
 }
 
 export interface Gateway {

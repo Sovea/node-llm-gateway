@@ -58,6 +58,8 @@ Model artifacts are cached per file under `cacheDir/artifacts/<name>-<hash>/`. T
 
 The `node-llama-cpp` adapter defaults to resetting session history for each request, matching the stateless OpenAI Chat Completions request model. It maps request `messages` into `node-llama-cpp` chat history, then prompts from the final user message when one is present. Tool calls are returned as OpenAI-compatible `tool_calls`; the gateway does not execute caller tools.
 
+Managed `llama-server` models are started as private backend subprocesses and should be disposed when the application shuts down. Call `served.dispose()` for server mode, or `modelRegistry.dispose?.()` for in-memory fetch mode. `served.close()` keeps registry ownership unchanged by default; pass `disposeModelRegistryOnClose: true` if closing the server should also dispose loaded models. Standalone CLI/server processes can opt into best-effort `SIGINT`/`SIGTERM` cleanup with `shutdownHooks: true`, but embedded library usage should usually leave hooks disabled and dispose resources explicitly.
+
 For custom model backends, implement `ModelRegistry` and return `GatewayModel` instances:
 
 ```ts

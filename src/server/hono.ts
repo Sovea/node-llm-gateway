@@ -10,6 +10,7 @@ export interface ServedGateway {
   url: string
   ready: Promise<void>
   close(): Promise<void>
+  dispose(): Promise<void>
 }
 
 export function createGatewayApp(options: CreateGatewayAppOptions): Hono {
@@ -36,6 +37,36 @@ export function serveGateway(options: ServeGatewayOptions): ServedGateway {
     url = `http://${hostname}:${address.port}`
     resolveReady()
   })
+  let closePromise: Promise<void> | undefined
+  let disposePromise: Promise<void> | undefined
+  const uninstallShutdownHooks = options.shutdownHooks === true
+    ? installShutdownHooks(() => dispose())
+    : undefined
+
+  function closeServer(): Promise<void> {
+    closePromise ??= new Promise((resolve, reject) => {
+      server.close((error?: Error) => {
+        uninstallShutdownHooks?.()
+        if (error) {
+          reject(error)
+          return
+        }
+        resolve()
+      })
+    })
+    return closePromise
+  }
+
+  async function dispose(): Promise<void> {
+    disposePromise ??= (async () => {
+      try {
+        await closeServer()
+      } finally {
+        await options.modelRegistry.dispose?.()
+      }
+    })()
+    return disposePromise
+  }
 
   return {
     app,
@@ -46,16 +77,11 @@ export function serveGateway(options: ServeGatewayOptions): ServedGateway {
     },
     ready,
     close() {
-      return new Promise((resolve, reject) => {
-        server.close((error?: Error) => {
-          if (error) {
-            reject(error)
-            return
-          }
-          resolve()
-        })
-      })
+      return options.disposeModelRegistryOnClose === true
+        ? dispose()
+        : closeServer()
     },
+    dispose,
   }
 }
 
@@ -71,4 +97,28 @@ function bindGatewayToHono(gateway: ReturnType<typeof createGateway>): Hono {
   })
 
   return app
+}
+
+function installShutdownHooks(dispose: () => Promise<void>): () => void {
+  const signals: NodeJS.Signals[] = ['SIGINT', 'SIGTERM']
+  let shutdownStarted = false
+  const removers = signals.map((signal) => {
+    const handler = () => {
+      if (shutdownStarted) {
+        return
+      }
+      shutdownStarted = true
+      void dispose().finally(() => {
+        process.exit(signal === 'SIGINT' ? 130 : 143)
+      })
+    }
+    process.once(signal, handler)
+    return () => process.off(signal, handler)
+  })
+
+  return () => {
+    for (const remove of removers) {
+      remove()
+    }
+  }
 }

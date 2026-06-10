@@ -18,7 +18,7 @@ const nodeLlamaCppMocks = vi.hoisted(() => ({
   sessions: [] as unknown[],
 }))
 
-const childProcessMocks = vi.hoisted(() => {
+const processMocks = vi.hoisted(() => {
   class FakeEmitter {
     private readonly handlers = new Map<string, Array<(...args: unknown[]) => void>>()
 
@@ -48,28 +48,71 @@ const childProcessMocks = vi.hoisted(() => {
     }
   }
 
-  function createProcess() {
+  let nextPid = 10_000
+
+  function createProcess(options: { exitOnKill?: boolean } = {}) {
     const emitter = new FakeEmitter()
-    return {
-      stdout: new FakeEmitter(),
-      stderr: new FakeEmitter(),
-      killed: false,
-      kill: vi.fn(function kill(this: { killed: boolean }) {
-        this.killed = true
-        emitter.emit('exit', 0, null)
-        return true
-      }),
-      on: emitter.on.bind(emitter),
-      once: emitter.once.bind(emitter),
-      emit: emitter.emit.bind(emitter),
+    let resolvePromise!: (value: unknown) => void
+    let rejectPromise!: (error: unknown) => void
+    const promise = new Promise((resolve, reject) => {
+      resolvePromise = resolve
+      rejectPromise = reject
+    }) as Promise<unknown> & Record<string, unknown>
+    const processObject = promise as Promise<unknown> & {
+      stdout: FakeEmitter
+      stderr: FakeEmitter
+      pid: number
+      killed: boolean
+      kill: ReturnType<typeof vi.fn>
+      on: FakeEmitter['on']
+      once: FakeEmitter['once']
+      off: FakeEmitter['off']
+      emit: (event: string, ...args: unknown[]) => void
     }
+
+    processObject.stdout = new FakeEmitter()
+    processObject.stderr = new FakeEmitter()
+    processObject.pid = nextPid++
+    processObject.killed = false
+    processObject.kill = vi.fn(function kill(this: { killed: boolean }) {
+      this.killed = true
+      if (options.exitOnKill !== false) {
+        processObject.emit('exit', 0, null)
+      }
+      return true
+    })
+    processObject.on = emitter.on.bind(emitter)
+    processObject.once = emitter.once.bind(emitter)
+    processObject.off = emitter.off.bind(emitter)
+    processObject.emit = (event, ...args) => {
+      emitter.emit(event, ...args)
+      if (event === 'exit') {
+        resolvePromise({ exitCode: args[0], signal: args[1], failed: args[0] !== 0 })
+      }
+      if (event === 'error') {
+        rejectPromise(args[0])
+      }
+    }
+
+    return processObject
   }
 
   return {
     createProcess,
-    spawn: vi.fn(),
+    execa: vi.fn(),
+    treeKill: vi.fn((_pid: number, _signal: string | number, callback?: (error?: Error) => void) => {
+      callback?.()
+    }),
   }
 })
+
+vi.mock('execa', () => ({
+  execa: processMocks.execa,
+}))
+
+vi.mock('tree-kill', () => ({
+  default: processMocks.treeKill,
+}))
 
 vi.mock('node-llama-cpp', () => {
   class LlamaChatSession {
@@ -125,10 +168,6 @@ vi.mock('node-llama-cpp', () => {
   }
 })
 
-vi.mock('node:child_process', () => ({
-  spawn: childProcessMocks.spawn,
-}))
-
 const {
   createGateway,
   createGatewayApp,
@@ -143,8 +182,13 @@ const {
 } = await import('../src')
 
 beforeEach(() => {
+  vi.useRealTimers()
   vi.unstubAllGlobals()
-  childProcessMocks.spawn.mockReset()
+  processMocks.execa.mockReset()
+  processMocks.treeKill.mockReset()
+  processMocks.treeKill.mockImplementation((_pid: number, _signal: string | number, callback?: (error?: Error) => void) => {
+    callback?.()
+  })
   nodeLlamaCppMocks.activeGenerations = 0
   nodeLlamaCppMocks.contextDisposers = []
   nodeLlamaCppMocks.maxActiveGenerations = 0
@@ -1117,8 +1161,8 @@ test('remote llama-server backend streams SSE chunks as gateway stream events', 
 })
 
 test('managed llama-server backend starts a private process and disposes it', async () => {
-  const child = childProcessMocks.createProcess()
-  childProcessMocks.spawn.mockReturnValue(child)
+  const child = processMocks.createProcess()
+  processMocks.execa.mockReturnValue(child)
   const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
     if (String(input).endsWith('/health')) {
       return Response.json({ status: 'ok' })
@@ -1157,7 +1201,7 @@ test('managed llama-server backend starts a private process and disposes it', as
     ],
   })
 
-  expect(childProcessMocks.spawn).toHaveBeenCalledWith(
+  expect(processMocks.execa).toHaveBeenCalledWith(
     'llama-server.exe',
     [
       '--host',
@@ -1175,6 +1219,11 @@ test('managed llama-server backend starts a private process and disposes it', as
     ],
     expect.objectContaining({
       shell: false,
+      cleanup: true,
+      forceKillAfterDelay: 5_000,
+      reject: false,
+      stdout: 'pipe',
+      stderr: 'pipe',
     }),
   )
 
@@ -1185,11 +1234,12 @@ test('managed llama-server backend starts a private process and disposes it', as
 
   await registry.dispose?.()
   expect(child.kill).toHaveBeenCalled()
+  expect(processMocks.treeKill).not.toHaveBeenCalled()
 })
 
 test('managed llama-server backend omits mmproj when no mmproj artifact is declared', async () => {
-  const child = childProcessMocks.createProcess()
-  childProcessMocks.spawn.mockReturnValue(child)
+  const child = processMocks.createProcess()
+  processMocks.execa.mockReturnValue(child)
   vi.stubGlobal('fetch', vi.fn(async () => Response.json({ status: 'ok' })))
 
   const registry = await createModelRegistry({
@@ -1206,7 +1256,7 @@ test('managed llama-server backend omits mmproj when no mmproj artifact is decla
     ],
   })
 
-  expect(childProcessMocks.spawn).toHaveBeenCalledWith(
+  expect(processMocks.execa).toHaveBeenCalledWith(
     'llama-server.exe',
     [
       '--host',
@@ -1218,10 +1268,147 @@ test('managed llama-server backend omits mmproj when no mmproj artifact is decla
     ],
     expect.objectContaining({
       shell: false,
+      cleanup: true,
+      forceKillAfterDelay: 5_000,
+      reject: false,
+      stdout: 'pipe',
+      stderr: 'pipe',
     }),
   )
 
   await registry.dispose?.()
+})
+
+test('managed llama-server backend force-kills the process tree when graceful dispose does not exit', async () => {
+  vi.useFakeTimers()
+  const child = processMocks.createProcess({ exitOnKill: false })
+  processMocks.execa.mockReturnValue(child)
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ status: 'ok' })))
+
+  const registry = await createModelRegistry({
+    cacheDir: './models',
+    models: [
+      llamaCppServerModel({
+        id: 'managed',
+        binaryPath: 'llama-server.exe',
+        artifacts: testArtifacts('model.gguf'),
+        port: 3456,
+        startupTimeoutMs: 1_000,
+        preload: true,
+      }),
+    ],
+  })
+
+  const disposePromise = registry.dispose?.()
+  await vi.advanceTimersByTimeAsync(2_000)
+  await disposePromise
+
+  expect(child.kill).toHaveBeenCalled()
+  expect(processMocks.treeKill).toHaveBeenCalledWith(child.pid, 'SIGKILL', expect.any(Function))
+})
+
+test('managed llama-server backend disposes the process when readiness times out', async () => {
+  const child = processMocks.createProcess()
+  processMocks.execa.mockReturnValue(child)
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 503 })))
+
+  await expect(createModelRegistry({
+    cacheDir: './models',
+    models: [
+      llamaCppServerModel({
+        id: 'managed',
+        binaryPath: 'llama-server.exe',
+        artifacts: testArtifacts('model.gguf'),
+        port: 3456,
+        startupTimeoutMs: 0,
+        preload: true,
+      }),
+    ],
+  })).rejects.toMatchObject({
+    status: 503,
+    code: 'backend_unavailable',
+  })
+
+  expect(child.kill).toHaveBeenCalled()
+})
+
+test('managed llama-server backend reports backend_unavailable when spawning fails', async () => {
+  processMocks.execa.mockImplementation(() => {
+    throw new Error('spawn failed')
+  })
+
+  await expect(createModelRegistry({
+    cacheDir: './models',
+    models: [
+      llamaCppServerModel({
+        id: 'managed',
+        binaryPath: 'missing-llama-server.exe',
+        artifacts: testArtifacts('model.gguf'),
+        port: 3456,
+        startupTimeoutMs: 1_000,
+        preload: true,
+      }),
+    ],
+  })).rejects.toMatchObject({
+    status: 503,
+    code: 'backend_unavailable',
+  })
+
+  expect(processMocks.treeKill).not.toHaveBeenCalled()
+})
+
+test('managed llama-server backend reports backend_unavailable when the process exits before readiness', async () => {
+  const child = processMocks.createProcess()
+  processMocks.execa.mockReturnValue(child)
+  vi.stubGlobal('fetch', vi.fn(async () => {
+    child.emit('exit', 1, null)
+    return new Response(null, { status: 503 })
+  }))
+
+  await expect(createModelRegistry({
+    cacheDir: './models',
+    models: [
+      llamaCppServerModel({
+        id: 'managed',
+        binaryPath: 'llama-server.exe',
+        artifacts: testArtifacts('model.gguf'),
+        port: 3456,
+        startupTimeoutMs: 1_000,
+        preload: true,
+      }),
+    ],
+  })).rejects.toMatchObject({
+    status: 503,
+    code: 'backend_unavailable',
+  })
+})
+
+test('managed llama-server backend reports backend_unavailable when a ready process later exits', async () => {
+  const child = processMocks.createProcess()
+  processMocks.execa.mockReturnValue(child)
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ status: 'ok' })))
+
+  const registry = await createModelRegistry({
+    cacheDir: './models',
+    models: [
+      llamaCppServerModel({
+        id: 'managed',
+        binaryPath: 'llama-server.exe',
+        artifacts: testArtifacts('model.gguf'),
+        port: 3456,
+        startupTimeoutMs: 1_000,
+        preload: true,
+      }),
+    ],
+  })
+
+  const model = await registry.getModel('managed')
+  child.emit('exit', 1, null)
+
+  await expect(model?.completeChat(gatewayChatRequest({ model: 'managed' }))).rejects.toMatchObject({
+    status: 503,
+    code: 'backend_unavailable',
+  })
 })
 
 test('binds the same protocol handlers through a Hono app', async () => {
@@ -1277,6 +1464,167 @@ test('serves the OpenAI-compatible route over a localhost HTTP server', async ()
     expect(body.choices[0].message.content).toBe('from localhost')
   } finally {
     await served.close()
+  }
+})
+
+test('served gateway close keeps model registry ownership by default', async () => {
+  const registryDispose = vi.fn()
+  const served = serveGateway({
+    port: 0,
+    protocols: ['openai'],
+    modelRegistry: {
+      ...testModelRegistry({
+        'local-llama': {
+          async completeChat() {
+            return {
+              content: 'from localhost',
+              finishReason: 'stop',
+            }
+          },
+        },
+      }),
+      dispose: registryDispose,
+    },
+  })
+
+  await served.ready
+  await served.close()
+
+  expect(registryDispose).not.toHaveBeenCalled()
+})
+
+test('served gateway close disposes the model registry when configured', async () => {
+  const registryDispose = vi.fn()
+  const served = serveGateway({
+    port: 0,
+    protocols: ['openai'],
+    disposeModelRegistryOnClose: true,
+    modelRegistry: {
+      ...testModelRegistry({
+        'local-llama': {
+          async completeChat() {
+            return {
+              content: 'from localhost',
+              finishReason: 'stop',
+            }
+          },
+        },
+      }),
+      dispose: registryDispose,
+    },
+  })
+
+  await served.ready
+  await served.close()
+
+  expect(registryDispose).toHaveBeenCalledTimes(1)
+})
+
+test('served gateway dispose is idempotent and disposes the model registry', async () => {
+  const registryDispose = vi.fn()
+  const served = serveGateway({
+    port: 0,
+    protocols: ['openai'],
+    modelRegistry: {
+      ...testModelRegistry({
+        'local-llama': {
+          async completeChat() {
+            return {
+              content: 'from localhost',
+              finishReason: 'stop',
+            }
+          },
+        },
+      }),
+      dispose: registryDispose,
+    },
+  })
+
+  await served.ready
+  await served.dispose()
+  await served.dispose()
+
+  expect(registryDispose).toHaveBeenCalledTimes(1)
+})
+
+test('served gateway registers shutdown hooks only when configured', async () => {
+  const onceSpy = vi.spyOn(process, 'once')
+  const served = serveGateway({
+    port: 0,
+    protocols: ['openai'],
+    modelRegistry: testModelRegistry({
+      'local-llama': {
+        async completeChat() {
+          return {
+            content: 'from localhost',
+            finishReason: 'stop',
+          }
+        },
+      },
+    }),
+  })
+
+  try {
+    await served.ready
+    expect(onceSpy.mock.calls.filter(([event]) => event === 'SIGINT' || event === 'SIGTERM')).toHaveLength(0)
+  } finally {
+    onceSpy.mockRestore()
+    await served.close()
+  }
+})
+
+test('served gateway shutdown hook disposes resources and exits with the signal code', async () => {
+  const handlers = new Map<string | symbol, () => void>()
+  const registryDispose = vi.fn()
+  let resolveExit!: (code: string | number | null | undefined) => void
+  const exitCalled = new Promise<string | number | null | undefined>((resolve) => {
+    resolveExit = resolve
+  })
+  const onceSpy = vi.spyOn(process, 'once').mockImplementation(((event: string | symbol, listener: (...args: unknown[]) => void) => {
+    if (event === 'SIGINT' || event === 'SIGTERM') {
+      handlers.set(event, listener)
+    }
+    return process
+  }) as typeof process.once)
+  const offSpy = vi.spyOn(process, 'off').mockImplementation((() => process) as typeof process.off)
+  const exitSpy = vi.spyOn(process, 'exit').mockImplementation(((code?: string | number | null) => {
+    resolveExit(code)
+    return undefined as never
+  }) as typeof process.exit)
+  const served = serveGateway({
+    port: 0,
+    protocols: ['openai'],
+    shutdownHooks: true,
+    modelRegistry: {
+      ...testModelRegistry({
+        'local-llama': {
+          async completeChat() {
+            return {
+              content: 'from localhost',
+              finishReason: 'stop',
+            }
+          },
+        },
+      }),
+      dispose: registryDispose,
+    },
+  })
+
+  try {
+    await served.ready
+    handlers.get('SIGTERM')?.()
+    await expect(exitCalled).resolves.toBe(143)
+    expect(registryDispose).toHaveBeenCalledTimes(1)
+    expect(exitSpy).toHaveBeenCalledWith(143)
+    expect(offSpy).toHaveBeenCalledWith('SIGINT', expect.any(Function))
+    expect(offSpy).toHaveBeenCalledWith('SIGTERM', expect.any(Function))
+  } finally {
+    onceSpy.mockRestore()
+    offSpy.mockRestore()
+    exitSpy.mockRestore()
+    if (registryDispose.mock.calls.length === 0) {
+      await served.dispose()
+    }
   }
 })
 

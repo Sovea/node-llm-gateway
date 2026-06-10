@@ -1,7 +1,8 @@
-import { spawn } from 'node:child_process'
 import { createServer } from 'node:net'
-import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import type { AddressInfo } from 'node:net'
+import { execa } from 'execa'
+import type { ResultPromise } from 'execa'
+import treeKill from 'tree-kill'
 import { resolveLlamaCppArtifacts } from '../artifacts/llama-cpp'
 import type { LlamaCppArtifacts } from '../artifacts/llama-cpp'
 import type { LoadedRegistryModel, ModelRegistryLoadContext, ModelRegistryModelFactoryConfig } from '../model-registry'
@@ -81,6 +82,7 @@ interface UpstreamChatOptions {
 
 const defaultHost = '127.0.0.1'
 const defaultStartupTimeoutMs = 120_000
+const gracefulShutdownTimeoutMs = 2_000
 type GatewayHeadersInit = ConstructorParameters<typeof Headers>[0]
 const defaultCapabilities: GatewayModelCapabilities = {
   inputModalities: ['text'],
@@ -179,23 +181,30 @@ class LlamaCppServerGatewayModel implements GatewayModel {
   }
 
   async completeChat(request: GatewayChatRequest): Promise<GatewayChatResult> {
+    this.options.process?.assertRunning()
     await this.assertSupportedRequest(request)
     const body = this.createRequestBody(request, false)
-    const response = await this.options.client.chat(body, {
+    const response = await this.withProcessErrorMapping(() => this.options.client.chat(body, {
       stream: false,
       signal: request.signal,
-    })
+    }))
 
     return formatChatResult(response)
   }
 
   async *streamChat(request: GatewayChatRequest): AsyncIterable<GatewayChatStreamEvent> {
+    this.options.process?.assertRunning()
     await this.assertSupportedRequest(request)
     const body = this.createRequestBody(request, true)
-    yield* this.options.client.streamChat(body, {
-      stream: true,
-      signal: request.signal,
-    })
+    try {
+      yield* this.options.client.streamChat(body, {
+        stream: true,
+        signal: request.signal,
+      })
+    } catch (error) {
+      this.options.process?.assertRunning()
+      throw error
+    }
   }
 
   async dispose(): Promise<void> {
@@ -212,6 +221,15 @@ class LlamaCppServerGatewayModel implements GatewayModel {
           code: 'unsupported_request',
         })
       }
+    }
+  }
+
+  private async withProcessErrorMapping<T>(operation: () => Promise<T>): Promise<T> {
+    try {
+      return await operation()
+    } catch (error) {
+      this.options.process?.assertRunning()
+      throw error
     }
   }
 
@@ -249,9 +267,10 @@ class LlamaCppServerGatewayModel implements GatewayModel {
 }
 
 class LlamaCppServerProcess {
-  private child?: ChildProcessWithoutNullStreams
+  private child?: ResultPromise
   private baseUrl?: string
   private exited = false
+  private disposePromise?: Promise<void>
   private startError?: Error
   private readonly stderrChunks: string[] = []
   private readonly stdoutChunks: string[] = []
@@ -267,19 +286,35 @@ class LlamaCppServerProcess {
       ? await findAvailablePort(this.options.host)
       : this.options.port
     const args = this.createArgs(port)
-    const child = spawn(this.options.binaryPath, args, {
-      shell: false,
-      cwd: this.options.cwd,
-      env: {
-        ...process.env,
-        ...this.options.env,
-      },
-    })
+    let child: ResultPromise
+    try {
+      child = execa(this.options.binaryPath, args, {
+        shell: false,
+        cleanup: true,
+        forceKillAfterDelay: 5_000,
+        reject: false,
+        stdout: 'pipe',
+        stderr: 'pipe',
+        cwd: this.options.cwd,
+        env: {
+          ...process.env,
+          ...this.options.env,
+        },
+      })
+    } catch (error) {
+      this.startError = toError(error)
+      this.exited = true
+      throw new GatewayError(`Failed to start llama-server: ${this.startError.message}${this.formatProcessOutput()}`, {
+        status: 503,
+        code: 'backend_unavailable',
+      })
+    }
+
     this.child = child
     this.baseUrl = `http://${this.options.host}:${port}`
 
-    child.stdout.on('data', (chunk) => this.pushProcessOutput(this.stdoutChunks, chunk))
-    child.stderr.on('data', (chunk) => this.pushProcessOutput(this.stderrChunks, chunk))
+    child.stdout?.on('data', (chunk) => this.pushProcessOutput(this.stdoutChunks, chunk))
+    child.stderr?.on('data', (chunk) => this.pushProcessOutput(this.stderrChunks, chunk))
     child.once('exit', () => {
       this.exited = true
     })
@@ -287,25 +322,24 @@ class LlamaCppServerProcess {
       this.startError = error
       this.exited = true
     })
+    void child.catch((error) => {
+      this.startError = toError(error)
+      this.exited = true
+    })
 
-    await this.waitUntilReady()
+    try {
+      await this.waitUntilReady()
+    } catch (error) {
+      await this.disposeIgnoringErrors()
+      throw error
+    }
+
     return this.baseUrl
   }
 
   async dispose(): Promise<void> {
-    if (!this.child || this.child.killed) {
-      return
-    }
-
-    const child = this.child
-    await new Promise<void>((resolve) => {
-      const timeout = setTimeout(resolve, 2_000)
-      child.once('exit', () => {
-        clearTimeout(timeout)
-        resolve()
-      })
-      child.kill()
-    })
+    this.disposePromise ??= this.disposeInternal()
+    return this.disposePromise
   }
 
   assertRunning(): void {
@@ -315,6 +349,30 @@ class LlamaCppServerProcess {
         code: 'backend_unavailable',
       })
     }
+  }
+
+  private async disposeInternal(): Promise<void> {
+    if (!this.child) {
+      return
+    }
+
+    const child = this.child
+    if (!this.exited) {
+      child.kill()
+      const gracefullyExited = await this.waitForExit(gracefulShutdownTimeoutMs)
+      if (!gracefullyExited && child.pid !== undefined) {
+        await killProcessTree(child.pid)
+        this.exited = true
+      }
+    }
+
+    this.exited = true
+  }
+
+  private async disposeIgnoringErrors(): Promise<void> {
+    try {
+      await this.dispose()
+    } catch {}
   }
 
   private createArgs(port: number): string[] {
@@ -365,6 +423,13 @@ class LlamaCppServerProcess {
         return
       }
 
+      if (this.exited) {
+        throw new GatewayError(`llama-server exited before becoming ready${this.formatProcessOutput()}`, {
+          status: 503,
+          code: 'backend_unavailable',
+        })
+      }
+
       await sleep(100)
     }
 
@@ -390,6 +455,28 @@ class LlamaCppServerProcess {
     ].filter((part) => part.length > 0)
 
     return parts.length > 0 ? `;${parts.join(';')}` : ''
+  }
+
+  private async waitForExit(timeoutMs: number): Promise<boolean> {
+    if (this.exited || !this.child) {
+      return true
+    }
+
+    const child = this.child
+    return new Promise((resolve) => {
+      const timeout = setTimeout(() => {
+        child.off('exit', onExit)
+        child.off('error', onExit)
+        resolve(false)
+      }, timeoutMs)
+      const onExit = () => {
+        clearTimeout(timeout)
+        this.exited = true
+        resolve(true)
+      }
+      child.once('exit', onExit)
+      child.once('error', onExit)
+    })
   }
 }
 
@@ -813,6 +900,19 @@ async function findAvailablePort(host: string): Promise<number> {
   })
 }
 
+async function killProcessTree(pid: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    treeKill(pid, 'SIGKILL', (error) => {
+      if (!error || isProcessAlreadyExitedError(error)) {
+        resolve()
+        return
+      }
+
+      reject(error)
+    })
+  })
+}
+
 function toDataUrl(data: string | undefined, mimeType: string | undefined): string | undefined {
   if (!data || data.startsWith('data:')) {
     return data
@@ -827,6 +927,20 @@ function createInternalApiKey(): string {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+function toError(error: unknown): Error {
+  return error instanceof Error ? error : new Error(String(error))
+}
+
+function isProcessAlreadyExitedError(error: Error): boolean {
+  const message = error.message.toLowerCase()
+  return message.includes('no such process')
+    || message.includes('not found')
+    || message.includes('not running')
+    || message.includes('does not exist')
+    || message.includes('no instance')
+    || message.includes('esrch')
 }
 
 function isObject(value: unknown): value is JsonObject {
