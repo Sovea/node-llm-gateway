@@ -4,11 +4,36 @@ export { openAIProtocol } from './protocols/openai/index'
 export { createGatewayApp, serveGateway } from './server/hono'
 export type { ServedGateway } from './server/hono'
 export { llamaCppArtifacts, resolveLlamaCppArtifacts } from './artifacts/llama-cpp'
-export { createNodeLlamaCppModel } from './adapters/node-llama-cpp/index'
-export { llamaCppServerModel } from './adapters/llama-cpp-server/index'
-export { createModelRegistry, modelRegistryEntry, nodeLlamaCppModel } from './model-registry'
-export type { NodeLlamaCppModelOptions } from './adapters/node-llama-cpp/index'
-export type { LlamaCppServerModelOptions } from './adapters/llama-cpp-server/index'
+export { createModelRegistry, defineModel } from './model-registry'
+export { createModelRuntime, createRuntimeFromRegistry } from './model-runtime'
+export {
+  createInMemoryRuntimeTransport,
+  createRemoteBackend,
+  createRemoteModelRuntime,
+  exposeModelRuntime,
+  RemoteModelRuntime,
+} from './remote-runtime'
+export { assertBackendSupportsRequest, normalizeBackendCapabilities } from './capabilities'
+export {
+  defineNodeLlamaCppBackend,
+  nodeLlamaCppBackend,
+} from './adapters/node-llama-cpp/index'
+export {
+  defineLlamaCppServerBackend,
+  llamaCppServerBackend,
+} from './adapters/llama-cpp-server/index'
+export {
+  defineOpenAICompatibleUpstream,
+  openAICompatibleUpstream,
+} from './adapters/upstreams/openai-compatible/index'
+export function defineCustomBackend(
+  backend: import('./types').GatewayBackend,
+): import('./types').GatewayBackend {
+  return backend
+}
+export type { NodeLlamaCppBackendOptions } from './adapters/node-llama-cpp/index'
+export type { LlamaCppServerBackendOptions } from './adapters/llama-cpp-server/index'
+export type { OpenAICompatibleUpstreamOptions } from './adapters/upstreams/openai-compatible/index'
 export type {
   LlamaCppArtifactRole,
   LlamaCppArtifactResolveOptions,
@@ -20,36 +45,51 @@ export type {
 } from './artifacts/llama-cpp'
 export type {
   CreateModelRegistryOptions,
-  LoadedRegistryModel,
-  ModelRegistryLoadContext,
-  ModelRegistryModelFactoryConfig,
-  ModelRegistryModelConfig,
-  NodeLlamaCppModelRegistryConfig,
 } from './model-registry'
+export type {
+  CreateModelRuntimeOptions,
+  GatewayModelRuntimeEvent,
+  GatewayModelRuntimeHooks,
+} from './model-runtime'
+export type {
+  GatewayRuntimeRequest,
+  GatewayRuntimeServerTransport,
+  GatewayRuntimeTransport,
+  GatewayRuntimeTransportHandler,
+  RemoteBackendOptions,
+  RemoteModelRuntimeOptions,
+} from './remote-runtime'
 export type {
   CreateGatewayAppOptions,
   CreateGatewayOptions,
   Gateway,
-  GatewayContentPart,
+  GatewayBackend,
+  GatewayBackendCapabilities,
+  GatewayBackendFeature,
+  GatewayBackendLoadOptions,
+  GatewayBackendLoadProgress,
+  GatewayBackendUnloadOptions,
+  GatewayCapabilityCheck,
+  GatewayChatLogprobs,
   GatewayChatMessage,
   GatewayChatRequest,
   GatewayChatResult,
   GatewayChatStreamEvent,
+  GatewayContentPart,
   GatewayCore,
   GatewayFetchInput,
   GatewayFinishReason,
   GatewayFunctionTool,
   GatewayInputModality,
   GatewayMessageAnnotation,
-  GatewayModel,
-  GatewayModelCapabilities,
-  GatewayModelFeature,
-  GatewayChatLogprobs,
+  GatewayModelRuntime,
+  GatewayModelRuntimeStatus,
   GatewayNoopOptions,
   GatewayOutputModality,
   GatewayProtocol,
   GatewayProtocolInput,
   GatewayProtocolName,
+  GatewayRequestContext,
   GatewayResponseFormat,
   GatewayStreamOptions,
   GatewayToolCall,
@@ -57,7 +97,9 @@ export type {
   GatewayUnsupportedOptions,
   GatewayUsage,
   JsonObject,
+  ModelBinding,
   ModelInfo,
   ModelRegistry,
+  ResolvedModel,
   ServeGatewayOptions,
 } from './types'

@@ -3,7 +3,8 @@ export type GatewayProtocolName = 'openai'
 export type GatewayProtocolInput = GatewayProtocolName | GatewayProtocol
 
 export interface CreateGatewayOptions {
-  modelRegistry: ModelRegistry
+  runtime?: GatewayModelRuntime
+  registry?: ModelRegistry
   protocols: GatewayProtocolInput[]
 }
 
@@ -12,7 +13,7 @@ export interface CreateGatewayAppOptions extends CreateGatewayOptions {}
 export interface ServeGatewayOptions extends CreateGatewayOptions {
   port?: number
   hostname?: string
-  disposeModelRegistryOnClose?: boolean
+  disposeRuntimeOnClose?: boolean
   shutdownHooks?: boolean
 }
 
@@ -50,34 +51,123 @@ export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'OPTIONS'
 export interface GatewayCore {
   completeChat(request: GatewayChatRequest): Promise<GatewayChatResult>
   streamChat(request: GatewayChatRequest): Promise<AsyncIterable<GatewayChatStreamEvent>>
+  listModels(): Promise<readonly ModelInfo[]>
+  resolveModel(modelId: string): Promise<ResolvedModel | undefined>
 }
 
-export interface GatewayModel {
-  readonly capabilities?: GatewayModelCapabilities
-  completeChat(request: GatewayChatRequest): Promise<GatewayChatResult>
-  streamChat?(request: GatewayChatRequest): AsyncIterable<GatewayChatStreamEvent>
+export interface GatewayRequestContext {
+  requestId: string
+  model: string
+  publicModelId: string
+  backendId: string
+  backendModelId: string
+  signal?: AbortSignal
+  metadata?: JsonObject
 }
+
+export interface GatewayBackend {
+  readonly id: string
+  readonly capabilities: GatewayBackendCapabilities
+  getModelInfo(modelId?: string): ModelInfo | undefined | null
+  load?(options?: GatewayBackendLoadOptions): Promise<ModelInfo> | ModelInfo
+  unload?(options?: GatewayBackendUnloadOptions): Promise<void> | void
+  supports?(request: GatewayChatRequest): GatewayCapabilityCheck
+  completeChat(request: GatewayChatRequest, context: GatewayRequestContext): Promise<GatewayChatResult>
+  streamChat?(request: GatewayChatRequest, context: GatewayRequestContext): AsyncIterable<GatewayChatStreamEvent>
+  dispose?(): void | Promise<void>
+}
+
+export interface GatewayBackendLoadOptions {
+  modelId?: string
+  signal?: AbortSignal
+  onProgress?: (progress: GatewayBackendLoadProgress) => void
+}
+
+export interface GatewayBackendUnloadOptions {
+  modelId?: string
+}
+
+export interface GatewayBackendLoadProgress {
+  type?: string
+  artifact?: string
+  artifactId?: string
+  totalSize?: number
+  downloadedSize?: number
+  attempt?: number
+  maxAttempts?: number
+}
+
+export type GatewayCapabilityCheck =
+  | { ok: true }
+  | {
+    ok: false
+    code: 'unsupported_modality' | 'unsupported_feature' | 'unsupported_combination' | 'invalid_request'
+    message: string
+    param?: string
+  }
 
 export interface ModelRegistry {
-  getModel(modelId: string): GatewayModel | undefined | Promise<GatewayModel | undefined>
+  resolveModel(modelId: string): ResolvedModel | undefined | Promise<ResolvedModel | undefined>
   listModels(): readonly ModelInfo[] | Promise<readonly ModelInfo[]>
   dispose?(): void | Promise<void>
+}
+
+export interface ResolvedModel {
+  id: string
+  requestedId: string
+  backendId: string
+  backendModelId: string
+  backend: GatewayBackend
+  info: ModelInfo
+}
+
+export interface ModelBinding {
+  id: string
+  backend: string | GatewayBackend
+  backendModelId?: string
+  aliases?: readonly string[]
+  ownedBy?: string
+  created?: number
+  metadata?: JsonObject
+}
+
+export interface GatewayModelRuntime {
+  readonly registry: ModelRegistry
+  listModels(): readonly ModelInfo[] | Promise<readonly ModelInfo[]>
+  resolveModel(modelId: string): ResolvedModel | undefined | Promise<ResolvedModel | undefined>
+  load(modelId: string, options?: { signal?: AbortSignal }): Promise<ModelInfo>
+  unload(modelId: string): Promise<void>
+  status(): readonly GatewayModelRuntimeStatus[] | Promise<readonly GatewayModelRuntimeStatus[]>
+  dispose(): Promise<void>
+}
+
+export interface GatewayModelRuntimeStatus {
+  id: string
+  backendId: string
+  backendModelId: string
+  loaded: boolean | null
+  info: ModelInfo
 }
 
 export interface ModelInfo {
   id: string
   aliases?: readonly string[]
-  capabilities?: GatewayModelCapabilities
+  name?: string
+  path?: string
+  ownedBy?: string
+  created?: number
+  capabilities?: GatewayBackendCapabilities
+  metadata?: JsonObject
 }
 
 export type GatewayInputModality = 'text' | 'image' | 'audio' | 'file'
 export type GatewayOutputModality = 'text'
-export type GatewayModelFeature = 'streaming' | 'tool_calls' | 'structured_outputs'
+export type GatewayBackendFeature = 'streaming' | 'tool_calls' | 'structured_outputs'
 
-export interface GatewayModelCapabilities {
+export interface GatewayBackendCapabilities {
   inputModalities: readonly GatewayInputModality[]
   outputModalities: readonly GatewayOutputModality[]
-  features: readonly GatewayModelFeature[]
+  features: readonly GatewayBackendFeature[]
 }
 
 export type GatewayMessageRole = 'system' | 'developer' | 'user' | 'assistant' | 'tool' | 'function'

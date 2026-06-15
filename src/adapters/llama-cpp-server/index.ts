@@ -1,35 +1,18 @@
-import type { LoadedRegistryModel, ModelRegistryModelFactoryConfig } from '../../model-registry'
-import { createManagedModel, createRemoteModel } from './model'
-import type { LlamaCppServerModelOptions } from './types'
+import { createManagedBackend, createRemoteBackend } from './model'
+import type { LlamaCppServerBackendOptions } from './types'
 
 export type {
-  LlamaCppServerManagedModelOptions,
-  LlamaCppServerModelOptions,
-  LlamaCppServerRemoteModelOptions,
+  LlamaCppServerManagedBackendOptions,
+  LlamaCppServerBackendOptions,
+  LlamaCppServerRemoteBackendOptions,
 } from './types'
 
-export function llamaCppServerModel(options: LlamaCppServerModelOptions): ModelRegistryModelFactoryConfig {
-  const capabilities = options.capabilities === undefined || options.capabilities === 'auto'
-    ? undefined
-    : options.capabilities
+export function llamaCppServerBackend(options: LlamaCppServerBackendOptions) {
+  return options.mode === 'remote'
+    ? createRemoteBackend(options)
+    : createManagedBackend(options)
+}
 
-  return {
-    kind: 'model-factory',
-    info: {
-      id: options.id,
-      ...(options.aliases ? { aliases: options.aliases } : {}),
-      ...(capabilities ? { capabilities } : {}),
-    },
-    preload: options.mode !== 'remote' && options.preload === true,
-    async load(context) {
-      const model = options.mode === 'remote'
-        ? createRemoteModel(options)
-        : await createManagedModel(options, context)
-
-      return {
-        model,
-        resources: [model],
-      } satisfies LoadedRegistryModel
-    },
-  }
+export function defineLlamaCppServerBackend(options: LlamaCppServerBackendOptions) {
+  return llamaCppServerBackend(options)
 }

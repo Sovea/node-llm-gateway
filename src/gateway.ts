@@ -1,14 +1,16 @@
-import { getRequiredModel, streamFromComplete } from './model-runtime'
+import { randomBytes } from 'node:crypto'
+import { assertBackendSupportsRequest } from './capabilities'
+import { createRuntimeFromRegistry, requireResolvedModel, streamFromComplete } from './model-runtime'
 import { openAIProtocol } from './protocols/openai/index'
 import type {
   CreateGatewayOptions,
   Gateway,
   GatewayCore,
   GatewayFetchInput,
+  GatewayModelRuntime,
   GatewayProtocol,
   GatewayProtocolInput,
   HttpMethod,
-  ModelRegistry,
   RegisteredGatewayRoute,
 } from './types'
 import { GatewayConfigurationError as ConfigurationError } from './types'
@@ -20,11 +22,16 @@ export function createGateway(options: CreateGatewayOptions): Gateway {
     throw new ConfigurationError('At least one protocol must be explicitly declared')
   }
 
-  if (!options.modelRegistry) {
-    throw new ConfigurationError('A modelRegistry must be provided')
+  if (!options.runtime && !options.registry) {
+    throw new ConfigurationError('A runtime or registry must be provided')
   }
 
-  const core = createGatewayCore(options.modelRegistry)
+  if (options.runtime && options.registry) {
+    throw new ConfigurationError('Provide either runtime or registry, not both')
+  }
+
+  const runtime = options.runtime ?? createRuntimeFromRegistry(options.registry!)
+  const core = createGatewayCore(runtime)
   const routes = normalizeProtocols(options.protocols).flatMap((protocol) => {
     return protocol.routes({ core }).map((route) => ({
       ...route,
@@ -49,19 +56,48 @@ export function createGateway(options: CreateGatewayOptions): Gateway {
   }
 }
 
-export function createGatewayCore(modelRegistry: ModelRegistry): GatewayCore {
+export function createGatewayCore(runtime: GatewayModelRuntime): GatewayCore {
   return {
     async completeChat(request) {
-      const model = await getRequiredModel(modelRegistry, request.model)
-      return model.completeChat(request)
+      const resolved = await requireResolvedModel(runtime, request.model)
+      const backendRequest = { ...request, model: resolved.backendModelId }
+      request.model = resolved.id
+      assertBackendSupportsRequest(resolved.backend, backendRequest)
+      return resolved.backend.completeChat(backendRequest, {
+        requestId: createRequestId(),
+        model: resolved.backendModelId,
+        publicModelId: resolved.id,
+        backendId: resolved.backendId,
+        backendModelId: resolved.backendModelId,
+        signal: request.signal,
+        metadata: request.noopOptions.metadata,
+      })
     },
     async streamChat(request) {
-      const model = await getRequiredModel(modelRegistry, request.model)
-      if (model.streamChat) {
-        return model.streamChat(request)
+      const resolved = await requireResolvedModel(runtime, request.model)
+      const backendRequest = { ...request, model: resolved.backendModelId }
+      request.model = resolved.id
+      assertBackendSupportsRequest(resolved.backend, backendRequest)
+      const context = {
+        requestId: createRequestId(),
+        model: resolved.backendModelId,
+        publicModelId: resolved.id,
+        backendId: resolved.backendId,
+        backendModelId: resolved.backendModelId,
+        signal: request.signal,
+        metadata: request.noopOptions.metadata,
+      }
+      if (resolved.backend.streamChat) {
+        return resolved.backend.streamChat(backendRequest, context)
       }
 
-      return streamFromComplete(model.completeChat(request))
+      return streamFromComplete(resolved.backend.completeChat(backendRequest, context))
+    },
+    async listModels() {
+      return runtime.listModels()
+    },
+    async resolveModel(modelId) {
+      return runtime.resolveModel(modelId)
     },
   }
 }
@@ -94,7 +130,7 @@ function assertUniqueRoutes(routes: RegisteredGatewayRoute[]): void {
 function matchRoute(routes: readonly RegisteredGatewayRoute[], request: Request): RegisteredGatewayRoute | undefined {
   const url = new URL(request.url)
   const method = request.method.toUpperCase() as HttpMethod
-  return routes.find((route) => route.method === method && route.path === url.pathname)
+  return routes.find((route) => route.method === method && pathMatches(route.path, url.pathname))
 }
 
 function toRequest(input: GatewayFetchInput, init?: RequestInit): Request {
@@ -110,6 +146,19 @@ function routeKey(method: string, path: string): string {
   return `${method.toUpperCase()} ${path}`
 }
 
+function pathMatches(routePath: string, requestPath: string): boolean {
+  if (routePath === requestPath) {
+    return true
+  }
+  const routeParts = routePath.split('/')
+  const requestParts = requestPath.split('/')
+  if (routeParts.length !== requestParts.length) {
+    return false
+  }
+
+  return routeParts.every((part, index) => part.startsWith(':') || part === requestParts[index])
+}
+
 function jsonResponse(body: unknown, status: number): Response {
   return Response.json(body, {
     status,
@@ -117,4 +166,8 @@ function jsonResponse(body: unknown, status: number): Response {
       'cache-control': 'no-store',
     },
   })
+}
+
+function createRequestId(): string {
+  return `gw_${randomBytes(12).toString('base64url')}`
 }

@@ -1,18 +1,19 @@
 import type { LlamaCppArtifacts } from '../../artifacts/llama-cpp'
 import type {
   GatewayChatRequest,
-  GatewayModelCapabilities,
+  GatewayBackendCapabilities,
   JsonObject,
 } from '../../types'
 
-export type LlamaCppServerModelOptions =
-  | LlamaCppServerManagedModelOptions
-  | LlamaCppServerRemoteModelOptions
+export type LlamaCppServerBackendOptions =
+  | LlamaCppServerManagedBackendOptions
+  | LlamaCppServerRemoteBackendOptions
 
-export interface LlamaCppServerManagedModelOptions extends LlamaCppServerBaseModelOptions {
+export interface LlamaCppServerManagedBackendOptions extends LlamaCppServerBaseBackendOptions {
   mode?: 'managed'
   binaryPath: string
   artifacts: LlamaCppArtifacts
+  cacheDir?: string
   args?: readonly string[]
   cwd?: string
   env?: Record<string, string>
@@ -23,7 +24,7 @@ export interface LlamaCppServerManagedModelOptions extends LlamaCppServerBaseMod
   apiKey?: string | 'auto'
 }
 
-export interface LlamaCppServerRemoteModelOptions extends LlamaCppServerBaseModelOptions {
+export interface LlamaCppServerRemoteBackendOptions extends LlamaCppServerBaseBackendOptions {
   mode: 'remote'
   baseUrl: string
   headers?: GatewayHeadersInit
@@ -31,10 +32,10 @@ export interface LlamaCppServerRemoteModelOptions extends LlamaCppServerBaseMode
   fetch?: typeof fetch
 }
 
-interface LlamaCppServerBaseModelOptions {
+interface LlamaCppServerBaseBackendOptions {
   id: string
   aliases?: readonly string[]
-  capabilities?: 'auto' | GatewayModelCapabilities
+  capabilities?: 'auto' | GatewayBackendCapabilities
   extraBody?: JsonObject | ((request: GatewayChatRequest) => JsonObject)
 }
 

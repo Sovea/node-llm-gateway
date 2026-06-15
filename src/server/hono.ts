@@ -62,7 +62,11 @@ export function serveGateway(options: ServeGatewayOptions): ServedGateway {
       try {
         await closeServer()
       } finally {
-        await options.modelRegistry.dispose?.()
+        if (options.runtime) {
+          await options.runtime.dispose()
+        } else {
+          await options.registry?.dispose?.()
+        }
       }
     })()
     return disposePromise
@@ -77,7 +81,7 @@ export function serveGateway(options: ServeGatewayOptions): ServedGateway {
     },
     ready,
     close() {
-      return options.disposeModelRegistryOnClose === true
+      return options.disposeRuntimeOnClose === true
         ? dispose()
         : closeServer()
     },

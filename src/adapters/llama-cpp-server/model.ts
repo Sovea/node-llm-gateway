@@ -1,169 +1,176 @@
 import { resolveLlamaCppArtifacts } from '../../artifacts/llama-cpp'
-import type { ModelRegistryLoadContext } from '../../model-registry'
-import { GatewayError } from '../../types'
 import type {
+  GatewayBackend,
+  GatewayBackendCapabilities,
   GatewayChatRequest,
   GatewayChatResult,
   GatewayChatStreamEvent,
-  GatewayModel,
-  GatewayModelCapabilities,
-  JsonObject,
+  GatewayRequestContext,
+  ModelInfo,
 } from '../../types'
 import { defaultCapabilities, defaultHost, defaultStartupTimeoutMs } from './constants'
+import { OpenAICompatibleUpstreamBackend } from '../upstreams/openai-compatible/index'
 import { LlamaCppServerClient } from './client'
-import { formatChatResult, formatMessage, getRequestInputModalities, isObject } from './format'
 import { LlamaCppServerProcess } from './process'
 import type {
-  LlamaCppServerManagedModelOptions,
-  LlamaCppServerRemoteModelOptions,
+  LlamaCppServerManagedBackendOptions,
+  LlamaCppServerRemoteBackendOptions,
 } from './types'
 
-export async function createManagedModel(
-  options: LlamaCppServerManagedModelOptions,
-  context: ModelRegistryLoadContext,
-): Promise<LlamaCppServerGatewayModel> {
-  const artifacts = await resolveLlamaCppArtifacts(options.artifacts, {
-    cacheDir: context.cacheDir,
-  })
-  const apiKey = options.apiKey === 'auto'
-    ? createInternalApiKey()
-    : options.apiKey
-  const process = new LlamaCppServerProcess({
-    binaryPath: options.binaryPath,
-    modelPath: artifacts.model.path,
-    mmprojPath: artifacts.mmproj?.path,
-    args: options.args,
-    cwd: options.cwd,
-    env: options.env,
-    host: options.host ?? defaultHost,
-    port: options.port ?? 'auto',
-    startupTimeoutMs: options.startupTimeoutMs ?? defaultStartupTimeoutMs,
-    apiKey,
-  })
-  const baseUrl = await process.start()
-
-  return new LlamaCppServerGatewayModel({
-    client: new LlamaCppServerClient({
-      baseUrl,
-      apiKey,
-    }),
-    process,
-    capabilities: options.capabilities,
-    extraBody: options.extraBody,
-  })
+export function createManagedBackend(options: LlamaCppServerManagedBackendOptions): GatewayBackend {
+  return new LlamaCppServerBackend(options)
 }
 
-export function createRemoteModel(options: LlamaCppServerRemoteModelOptions): LlamaCppServerGatewayModel {
-  return new LlamaCppServerGatewayModel({
-    client: new LlamaCppServerClient({
+export function createRemoteBackend(options: LlamaCppServerRemoteBackendOptions): GatewayBackend {
+  return new LlamaCppServerRemoteBackend(options)
+}
+
+class LlamaCppServerRemoteBackend implements GatewayBackend {
+  readonly id: string
+  readonly capabilities: GatewayBackendCapabilities
+  private readonly backend: OpenAICompatibleUpstreamBackend
+  private capabilitiesPromise?: Promise<GatewayBackendCapabilities>
+
+  constructor(private readonly options: LlamaCppServerRemoteBackendOptions) {
+    this.id = options.id
+    this.capabilities = typeof options.capabilities === 'object'
+      ? options.capabilities
+      : defaultCapabilities
+    this.backend = new OpenAICompatibleUpstreamBackend({
+      id: options.id,
       baseUrl: options.baseUrl,
-      headers: options.headers,
       apiKey: options.apiKey,
+      headers: options.headers,
       fetch: options.fetch,
-    }),
-    capabilities: options.capabilities,
-    extraBody: options.extraBody,
-  })
+      capabilities: this.capabilities,
+      extraBody: options.extraBody,
+    })
+  }
+
+  getModelInfo(modelId?: string): ModelInfo {
+    return {
+      ...this.backend.getModelInfo(modelId),
+      id: modelId ?? this.id,
+      aliases: this.options.aliases,
+      capabilities: this.capabilities,
+    }
+  }
+
+  async load(): Promise<ModelInfo> {
+    if (this.options.capabilities === undefined || this.options.capabilities === 'auto') {
+      this.capabilitiesPromise ??= new LlamaCppServerClient({
+        baseUrl: this.options.baseUrl,
+        headers: this.options.headers,
+        apiKey: this.options.apiKey,
+        fetch: this.options.fetch,
+      }).probeCapabilities().catch(() => defaultCapabilities)
+      await this.capabilitiesPromise
+    }
+    return this.getModelInfo()
+  }
+
+  completeChat(request: GatewayChatRequest, context: GatewayRequestContext): Promise<GatewayChatResult> {
+    return this.backend.completeChat(request, context)
+  }
+
+  streamChat(request: GatewayChatRequest, context: GatewayRequestContext): AsyncIterable<GatewayChatStreamEvent> {
+    return this.backend.streamChat(request, context)
+  }
 }
 
-export class LlamaCppServerGatewayModel implements GatewayModel {
-  private capabilitiesPromise?: Promise<GatewayModelCapabilities>
+class LlamaCppServerBackend implements GatewayBackend {
+  readonly id: string
+  readonly capabilities: GatewayBackendCapabilities
+  private process?: LlamaCppServerProcess
+  private backend?: OpenAICompatibleUpstreamBackend
+  private loadPromise?: Promise<ModelInfo>
 
-  constructor(private readonly options: {
-    client: LlamaCppServerClient
-    process?: LlamaCppServerProcess
-    capabilities?: 'auto' | GatewayModelCapabilities
-    extraBody?: JsonObject | ((request: GatewayChatRequest) => JsonObject)
-  }) {}
-
-  get capabilities(): GatewayModelCapabilities | undefined {
-    return typeof this.options.capabilities === 'object'
-      ? this.options.capabilities
-      : undefined
+  constructor(private readonly options: LlamaCppServerManagedBackendOptions) {
+    this.id = options.id
+    this.capabilities = typeof options.capabilities === 'object'
+      ? options.capabilities
+      : defaultCapabilities
   }
 
-  async completeChat(request: GatewayChatRequest): Promise<GatewayChatResult> {
-    this.options.process?.assertRunning()
-    await this.assertSupportedRequest(request)
-    const body = this.createRequestBody(request, false)
-    const response = await this.withProcessErrorMapping(() => this.options.client.chat(body, {
-      stream: false,
-      signal: request.signal,
-    }))
-
-    return formatChatResult(response)
-  }
-
-  async *streamChat(request: GatewayChatRequest): AsyncIterable<GatewayChatStreamEvent> {
-    this.options.process?.assertRunning()
-    await this.assertSupportedRequest(request)
-    const body = this.createRequestBody(request, true)
-    try {
-      yield* this.options.client.streamChat(body, {
-        stream: true,
-        signal: request.signal,
-      })
-    } catch (error) {
-      this.options.process?.assertRunning()
-      throw error
+  getModelInfo(modelId?: string): ModelInfo {
+    return {
+      id: modelId ?? this.id,
+      name: modelId ?? this.id,
+      ownedBy: 'local',
+      aliases: this.options.aliases,
+      capabilities: this.capabilities,
+      metadata: {
+        backend: 'llama-cpp-server',
+      },
     }
+  }
+
+  async load(): Promise<ModelInfo> {
+    this.loadPromise ??= this.start()
+    return this.loadPromise
+  }
+
+  async unload(): Promise<void> {
+    await this.dispose()
+  }
+
+  async completeChat(request: GatewayChatRequest, context: GatewayRequestContext): Promise<GatewayChatResult> {
+    await this.load()
+    this.process?.assertRunning()
+    return this.backend!.completeChat(request, context)
+  }
+
+  async *streamChat(request: GatewayChatRequest, context: GatewayRequestContext): AsyncIterable<GatewayChatStreamEvent> {
+    await this.load()
+    this.process?.assertRunning()
+    yield* this.backend!.streamChat(request, context)
   }
 
   async dispose(): Promise<void> {
-    await this.options.process?.dispose()
+    this.loadPromise = undefined
+    const process = this.process
+    this.process = undefined
+    this.backend = undefined
+    await process?.dispose()
   }
 
-  private async assertSupportedRequest(request: GatewayChatRequest): Promise<void> {
-    const capabilities = await this.getCapabilities()
-    const requestedModalities = getRequestInputModalities(request)
-    for (const modality of requestedModalities) {
-      if (!capabilities.inputModalities.includes(modality)) {
-        throw new GatewayError(`The selected llama-server model does not support ${modality} input`, {
-          status: 400,
-          code: 'unsupported_request',
-        })
-      }
-    }
-  }
+  private async start(): Promise<ModelInfo> {
+    const artifacts = await resolveLlamaCppArtifacts(this.options.artifacts, {
+      cacheDir: this.options.cacheDir,
+    })
+    const apiKey = this.options.apiKey === 'auto'
+      ? createInternalApiKey()
+      : this.options.apiKey
+    const process = new LlamaCppServerProcess({
+      binaryPath: this.options.binaryPath,
+      modelPath: artifacts.model.path,
+      mmprojPath: artifacts.mmproj?.path,
+      args: this.options.args,
+      cwd: this.options.cwd,
+      env: this.options.env,
+      host: this.options.host ?? defaultHost,
+      port: this.options.port ?? 'auto',
+      startupTimeoutMs: this.options.startupTimeoutMs ?? defaultStartupTimeoutMs,
+      apiKey,
+    })
 
-  private async withProcessErrorMapping<T>(operation: () => Promise<T>): Promise<T> {
-    try {
-      return await operation()
-    } catch (error) {
-      this.options.process?.assertRunning()
-      throw error
-    }
-  }
-
-  private getCapabilities(): Promise<GatewayModelCapabilities> {
-    if (typeof this.options.capabilities === 'object') {
-      return Promise.resolve(this.options.capabilities)
-    }
-
-    this.capabilitiesPromise ??= this.options.client.probeCapabilities().catch(() => defaultCapabilities)
-    return this.capabilitiesPromise
-  }
-
-  private createRequestBody(request: GatewayChatRequest, stream: boolean): JsonObject {
-    const body = isObject(request.raw) ? { ...request.raw } : {}
-    body.model = request.model
-    body.messages = request.messages.map(formatMessage)
-    body.stream = stream
-
-    if (request.temperature !== undefined) {
-      body.temperature = request.temperature
-    }
-    if (request.maxTokens !== undefined && body.max_tokens === undefined && body.max_completion_tokens === undefined) {
-      body.max_tokens = request.maxTokens
-    }
-
-    const extraBody = typeof this.options.extraBody === 'function'
-      ? this.options.extraBody(request)
-      : this.options.extraBody
-
+    const baseUrl = await process.start()
+    this.process = process
+    this.backend = new OpenAICompatibleUpstreamBackend({
+      id: this.id,
+      baseUrl,
+      apiKey,
+      capabilities: this.capabilities,
+      extraBody: this.options.extraBody,
+    })
     return {
-      ...body,
-      ...(extraBody ?? {}),
+      ...this.getModelInfo(),
+      path: artifacts.model.path,
+      metadata: {
+        ...this.getModelInfo().metadata,
+        modelPath: artifacts.model.path,
+        mmprojPath: artifacts.mmproj?.path,
+      },
     }
   }
 }

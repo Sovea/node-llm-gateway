@@ -4,7 +4,7 @@ import type { LlamaCppServerClientOptions, UpstreamChatOptions } from './types'
 import { GatewayError } from '../../types'
 import type {
   GatewayChatStreamEvent,
-  GatewayModelCapabilities,
+  GatewayBackendCapabilities,
   GatewayInputModality,
   JsonObject,
 } from '../../types'
@@ -33,7 +33,7 @@ export class LlamaCppServerClient {
     return false
   }
 
-  async probeCapabilities(): Promise<GatewayModelCapabilities> {
+  async probeCapabilities(): Promise<GatewayBackendCapabilities> {
     const props = await this.getJson('/props').catch(() => undefined)
     const modalities = parseModalities(props)
     if (modalities.length > 0) {

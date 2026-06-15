@@ -1,215 +1,104 @@
-import type {
-  LlamaChatSessionOptions,
-  LlamaContextOptions,
-  LlamaModelOptions,
-  LlamaOptions,
-} from 'node-llama-cpp'
-import { resolveLlamaCppArtifacts } from './artifacts/llama-cpp'
-import type { LlamaCppArtifacts } from './artifacts/llama-cpp'
-import { createNodeLlamaCppModel } from './adapters/node-llama-cpp/index'
-import { streamFromComplete } from './model-runtime'
 import { GatewayConfigurationError } from './types'
 import type {
-  GatewayModel,
+  GatewayBackend,
+  ModelBinding,
   ModelInfo,
   ModelRegistry,
+  ResolvedModel,
 } from './types'
 
 export interface CreateModelRegistryOptions {
-  cacheDir?: string
-  models: readonly ModelRegistryModelConfig[]
-  preload?: true | readonly string[]
+  backends?: readonly GatewayBackend[] | Record<string, GatewayBackend>
+  models: readonly ModelBinding[]
 }
 
-export interface ModelRegistryLoadContext {
-  cacheDir?: string
+interface NormalizedModelBinding {
+  readonly id: string
+  readonly backend: GatewayBackend
+  readonly backendId: string
+  readonly backendModelId: string
+  readonly aliases: readonly string[]
+  readonly ownedBy?: string
+  readonly created?: number
+  readonly metadata?: Record<string, unknown>
 }
 
-export type ModelRegistryModelConfig = ModelRegistryModelFactoryConfig
-
-export interface NodeLlamaCppModelRegistryConfig {
-  id: string
-  aliases?: readonly string[]
-  artifacts: LlamaCppArtifacts
-  preload?: boolean
-  llamaOptions?: LlamaOptions
-  modelOptions?: Omit<LlamaModelOptions, 'modelPath'>
-  contextOptions?: LlamaContextOptions
-  chatSessionOptions?: Omit<LlamaChatSessionOptions, 'contextSequence'>
+export function defineModel(binding: ModelBinding): ModelBinding {
+  return binding
 }
 
-export interface ModelRegistryModelFactoryConfig {
-  kind: 'model-factory'
-  info: ModelInfo
-  preload?: boolean
-  load(context: ModelRegistryLoadContext): GatewayModel | LoadedRegistryModel | Promise<GatewayModel | LoadedRegistryModel>
+export function createModelRegistry(options: CreateModelRegistryOptions): ModelRegistry {
+  return new DefaultModelRegistry(normalizeBindings(options))
 }
 
-export interface LoadedRegistryModel {
-  model: GatewayModel
-  resources?: readonly unknown[]
-}
-
-interface PreparedModelRecord {
-  readonly info: ModelInfo
-  readonly preload: boolean
-  readonly load: () => Promise<LoadedModel>
-  loaded?: LoadedModel
-  loadPromise?: Promise<LoadedModel>
-}
-
-interface LoadedModel {
-  readonly model: GatewayModel
-  readonly resources: readonly unknown[]
-}
-
-export function nodeLlamaCppModel(options: NodeLlamaCppModelRegistryConfig): ModelRegistryModelFactoryConfig {
-  return {
-    kind: 'model-factory',
-    info: {
-      id: options.id,
-      ...(options.aliases ? { aliases: options.aliases } : {}),
-    },
-    preload: options.preload === true,
-    async load(context) {
-      const artifacts = await resolveLlamaCppArtifacts(options.artifacts, {
-        cacheDir: context.cacheDir,
-      })
-
-      return createLoadedNodeLlamaCppModel(options, artifacts.model.path)
-    },
-  }
-}
-
-export function modelRegistryEntry(options: ModelRegistryModelFactoryConfig): ModelRegistryModelFactoryConfig {
-  return options
-}
-
-export async function createModelRegistry(options: CreateModelRegistryOptions): Promise<ModelRegistry> {
-  const definitions = normalizeModelDefinitions(options.models)
-  const records: PreparedModelRecord[] = []
-
-  for (const definition of definitions) {
-    records.push(await prepareModelRecord(definition, options))
-  }
-
-  const registry = new DefaultModelRegistry(records)
-  await registry.preload(options.preload)
-  await registry.preload(records
-    .filter((record) => record.preload)
-    .map((record) => record.info.id))
-  return registry
-}
-
-function normalizeModelDefinitions(models: readonly ModelRegistryModelConfig[]): readonly ModelRegistryModelConfig[] {
-  if (models.length === 0) {
-    throw new GatewayConfigurationError('At least one model must be declared')
+function normalizeBindings(options: CreateModelRegistryOptions): NormalizedModelBinding[] {
+  const backendLookup = normalizeBackends(options.backends)
+  if (options.models.length === 0) {
+    return []
   }
 
   const seen = new Map<string, string>()
-  for (const definition of models) {
-    const info = getModelInfo(definition)
-    assertModelKey(info.id, 'model id')
-    addModelKey(seen, info.id, info.id)
+  return options.models.map((binding) => {
+    assertModelKey(binding.id, 'model id')
+    addModelKey(seen, binding.id, binding.id)
 
-    for (const alias of info.aliases ?? []) {
-      assertModelKey(alias, `alias for model ${info.id}`)
-      addModelKey(seen, alias, info.id)
+    const backend = resolveBackend(binding.backend, backendLookup, binding.id)
+    const aliases = binding.aliases ?? []
+    for (const alias of aliases) {
+      assertModelKey(alias, `alias for model ${binding.id}`)
+      addModelKey(seen, alias, binding.id)
     }
-  }
-
-  return models
-}
-
-async function prepareModelRecord(
-  definition: ModelRegistryModelConfig,
-  options: CreateModelRegistryOptions,
-): Promise<PreparedModelRecord> {
-  if (!isModelFactoryConfig(definition)) {
-    throw new GatewayConfigurationError('Model declarations must be model factory entries')
-  }
-
-  return {
-    info: definition.info,
-    preload: definition.preload === true,
-    load: async () => normalizeLoadedModel(await definition.load({
-      cacheDir: options.cacheDir,
-    })),
-  }
-}
-
-async function createLoadedNodeLlamaCppModel(
-  definition: NodeLlamaCppModelRegistryConfig,
-  modelPath: string,
-): Promise<LoadedModel> {
-  const resources: unknown[] = []
-
-  try {
-    const { getLlama, LlamaChatSession } = await import('node-llama-cpp')
-    const llama = await getLlama(definition.llamaOptions)
-    const llamaModel = await llama.loadModel({
-      ...definition.modelOptions,
-      modelPath,
-    })
-    resources.push(llamaModel)
-
-    const context = await llamaModel.createContext(definition.contextOptions)
-    resources.push(context)
-
-    const contextSequence = context.getSequence()
-    resources.push(contextSequence)
-
-    const session = new LlamaChatSession({
-      ...definition.chatSessionOptions,
-      contextSequence,
-    })
-    resources.push(session)
 
     return {
-      model: serializeGatewayModel(createNodeLlamaCppModel({ session })),
-      resources,
+      id: binding.id,
+      backend,
+      backendId: typeof binding.backend === 'string' ? binding.backend : backend.id,
+      backendModelId: binding.backendModelId ?? binding.id,
+      aliases,
+      ownedBy: binding.ownedBy,
+      created: binding.created,
+      metadata: binding.metadata,
     }
-  } catch (error) {
-    await disposeResourcesIgnoringErrors(resources)
-    throw error
-  }
+  })
 }
 
-function normalizeLoadedModel(value: GatewayModel | LoadedRegistryModel): LoadedModel {
-  if (isLoadedRegistryModel(value)) {
-    return {
-      model: value.model,
-      resources: value.resources ?? [],
+function normalizeBackends(
+  backends: readonly GatewayBackend[] | Record<string, GatewayBackend> | undefined,
+): Map<string, GatewayBackend> {
+  const lookup = new Map<string, GatewayBackend>()
+  if (!backends) {
+    return lookup
+  }
+
+  const entries = Array.isArray(backends)
+    ? backends.map((backend) => [backend.id, backend] as const)
+    : Object.entries(backends)
+  for (const [id, backend] of entries) {
+    assertModelKey(id, 'backend id')
+    if (lookup.has(id)) {
+      throw new GatewayConfigurationError(`Duplicate backend id "${id}"`)
     }
+    lookup.set(id, backend)
   }
 
-  return {
-    model: value,
-    resources: [],
-  }
+  return lookup
 }
 
-function isLoadedRegistryModel(value: GatewayModel | LoadedRegistryModel): value is LoadedRegistryModel {
-  return typeof value === 'object'
-    && value !== null
-    && 'model' in value
-    && typeof value.model === 'object'
-    && value.model !== null
-}
-
-function getModelInfo(definition: ModelRegistryModelConfig): ModelInfo {
-  if (!isModelFactoryConfig(definition)) {
-    throw new GatewayConfigurationError('Model declarations must be model factory entries')
+function resolveBackend(
+  backend: string | GatewayBackend,
+  lookup: Map<string, GatewayBackend>,
+  modelId: string,
+): GatewayBackend {
+  if (typeof backend !== 'string') {
+    return backend
   }
 
-  return definition.info
-}
+  const resolved = lookup.get(backend)
+  if (!resolved) {
+    throw new GatewayConfigurationError(`Model "${modelId}" references unknown backend "${backend}"`)
+  }
 
-function isModelFactoryConfig(definition: unknown): definition is ModelRegistryModelFactoryConfig {
-  return typeof definition === 'object'
-    && definition !== null
-    && 'kind' in definition
-    && definition.kind === 'model-factory'
+  return resolved
 }
 
 function assertModelKey(value: string, label: string): void {
@@ -228,155 +117,66 @@ function addModelKey(seen: Map<string, string>, key: string, modelId: string): v
 }
 
 class DefaultModelRegistry implements ModelRegistry {
-  private readonly records = new Map<string, PreparedModelRecord>()
-  private readonly lookup = new Map<string, PreparedModelRecord>()
+  private readonly records = new Map<string, NormalizedModelBinding>()
+  private readonly lookup = new Map<string, NormalizedModelBinding>()
 
-  constructor(records: readonly PreparedModelRecord[]) {
-    for (const record of records) {
-      this.records.set(record.info.id, record)
-      this.lookup.set(record.info.id, record)
-
-      for (const alias of record.info.aliases ?? []) {
-        this.lookup.set(alias, record)
+  constructor(bindings: readonly NormalizedModelBinding[]) {
+    for (const binding of bindings) {
+      this.records.set(binding.id, binding)
+      this.lookup.set(binding.id, binding)
+      for (const alias of binding.aliases) {
+        this.lookup.set(alias, binding)
       }
     }
   }
 
-  async preload(preload: true | readonly string[] | undefined): Promise<void> {
-    if (preload === undefined) {
-      return
-    }
-
-    const modelIds = preload === true
-      ? Array.from(this.records.keys())
-      : preload
-
-    await Promise.all(modelIds.map(async (modelId) => {
-      const model = await this.getModel(modelId)
-      if (!model) {
-        throw new GatewayConfigurationError(`Cannot preload unknown model: ${modelId}`)
-      }
-    }))
-  }
-
-  async getModel(modelId: string): Promise<GatewayModel | undefined> {
-    const record = this.lookup.get(modelId)
-    if (!record) {
+  resolveModel(modelId: string): ResolvedModel | undefined {
+    const binding = this.lookup.get(modelId)
+    if (!binding) {
       return undefined
     }
 
-    return (await this.loadRecord(record)).model
+    return {
+      id: binding.id,
+      requestedId: modelId,
+      backendId: binding.backendId,
+      backendModelId: binding.backendModelId,
+      backend: binding.backend,
+      info: this.infoFor(binding),
+    }
   }
 
   listModels(): readonly ModelInfo[] {
-    return Array.from(this.records.values()).map((record) => record.info)
+    return Array.from(this.records.values()).map((binding) => this.infoFor(binding))
   }
 
   async dispose(): Promise<void> {
-    const loadedModels = Array.from(this.records.values()).flatMap((record) => record.loaded ? [record.loaded] : [])
-    await disposeResources(loadedModels.flatMap((loaded) => loaded.resources))
-  }
-
-  private loadRecord(record: PreparedModelRecord): Promise<LoadedModel> {
-    if (record.loaded) {
-      return Promise.resolve(record.loaded)
-    }
-
-    record.loadPromise ??= record.load().then((loaded) => {
-      record.loaded = loaded
-      return loaded
-    }, (error: unknown) => {
-      record.loadPromise = undefined
-      throw error
-    })
-
-    return record.loadPromise
-  }
-}
-
-function serializeGatewayModel(model: GatewayModel): GatewayModel {
-  const mutex = new AsyncMutex()
-
-  return {
-    ...(model.capabilities ? { capabilities: model.capabilities } : {}),
-    completeChat(request) {
-      return mutex.run(() => model.completeChat(request))
-    },
-    streamChat(request) {
-      return mutex.iterate(() => {
-        if (model.streamChat) {
-          return model.streamChat(request)
-        }
-
-        return streamFromComplete(model.completeChat(request))
-      })
-    },
-  }
-}
-
-class AsyncMutex {
-  private queue = Promise.resolve()
-
-  async run<T>(operation: () => Promise<T>): Promise<T> {
-    const previous = this.queue
-    let release!: () => void
-    this.queue = new Promise<void>((resolve) => {
-      release = resolve
-    })
-
-    await previous.catch(() => undefined)
-    try {
-      return await operation()
-    } finally {
-      release()
+    const disposed = new Set<GatewayBackend>()
+    for (const binding of this.records.values()) {
+      if (disposed.has(binding.backend)) {
+        continue
+      }
+      disposed.add(binding.backend)
+      await binding.backend.dispose?.()
     }
   }
 
-  async *iterate<T>(operation: () => AsyncIterable<T>): AsyncIterable<T> {
-    const previous = this.queue
-    let release!: () => void
-    this.queue = new Promise<void>((resolve) => {
-      release = resolve
-    })
-
-    await previous.catch(() => undefined)
-    try {
-      yield* operation()
-    } finally {
-      release()
+  private infoFor(binding: NormalizedModelBinding): ModelInfo {
+    const backendInfo = binding.backend.getModelInfo(binding.backendModelId) ?? undefined
+    return {
+      id: binding.id,
+      aliases: binding.aliases.length > 0 ? binding.aliases : undefined,
+      name: backendInfo?.name ?? binding.id,
+      path: backendInfo?.path,
+      ownedBy: backendInfo?.ownedBy ?? binding.ownedBy ?? 'local',
+      created: backendInfo?.created ?? binding.created,
+      capabilities: backendInfo?.capabilities ?? binding.backend.capabilities,
+      metadata: {
+        ...backendInfo?.metadata,
+        ...binding.metadata,
+        backendId: binding.backendId,
+        backendModelId: binding.backendModelId,
+      },
     }
   }
-}
-
-async function disposeResourcesIgnoringErrors(resources: readonly unknown[]): Promise<void> {
-  try {
-    await disposeResources(resources)
-  } catch {}
-}
-
-async function disposeResources(resources: readonly unknown[]): Promise<void> {
-  let firstError: unknown
-
-  for (const resource of resources.slice().reverse()) {
-    if (!isDisposable(resource)) {
-      continue
-    }
-
-    try {
-      await resource.dispose()
-    } catch (error) {
-      firstError ??= error
-    }
-  }
-
-  if (firstError) {
-    throw firstError
-  }
-}
-
-function isDisposable(value: unknown): value is { dispose(): unknown } {
-  return typeof value === 'object'
-    && value !== null
-    && 'dispose' in value
-    && typeof value.dispose === 'function'
 }

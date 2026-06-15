@@ -5,6 +5,7 @@ import type {
   GatewayToolCall,
   GatewayUsage,
   JsonObject,
+  ModelInfo,
 } from '../../types'
 import { createId, nowSeconds } from './utils'
 
@@ -35,6 +36,36 @@ export function formatChatCompletion(request: GatewayChatRequest, result: Gatewa
     ...(result.serviceTier ? { service_tier: result.serviceTier } : {}),
     ...(result.moderation ? { moderation: result.moderation } : {}),
     ...(result.usage ? { usage: formatUsage(result.usage) } : {}),
+  }
+}
+
+export function formatModelObject(info: ModelInfo): JsonObject {
+  return {
+    id: info.id,
+    object: 'model',
+    created: info.created ?? nowSeconds(),
+    owned_by: info.ownedBy ?? 'local',
+  }
+}
+
+export function formatModelsList(models: readonly ModelInfo[]): JsonObject {
+  return {
+    object: 'list',
+    data: models.map(formatModelObject),
+  }
+}
+
+export function formatGatewayModelObject(info: ModelInfo): JsonObject {
+  return {
+    id: info.id,
+    object: 'gateway.model',
+    name: info.name ?? info.id,
+    path: info.path,
+    aliases: info.aliases ?? [],
+    owned_by: info.ownedBy ?? 'local',
+    created: info.created,
+    capabilities: info.capabilities,
+    metadata: info.metadata ?? {},
   }
 }
 
