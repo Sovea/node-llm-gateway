@@ -54,7 +54,7 @@ Preserve the existing layering:
 - `model-registry.ts`: public model bindings, alias lookup, backend metadata shaping, duplicate checks, and shared backend disposal.
 - `model-runtime.ts`: runtime load/unload/status and registry-backed runtime adapter.
 - `capabilities.ts`: centralized backend capability and `supports(request)` checks.
-- `remote-runtime.ts`: transport-based runtime proxy/exposure for Electron-style process boundaries.
+- `remote-runtime/*`: RPC client/server, in-process bridge, MessagePort adapter, and remote backend proxy for process-boundary runtimes.
 - `protocols/openai/*`: OpenAI request parsing, validation, model routes, error formatting, response formatting, and SSE framing.
 - `adapters/node-llama-cpp/*`: in-process `node-llama-cpp` backend integration.
 - `adapters/llama-cpp-server/*`: private or remote `llama-server` backend integration.

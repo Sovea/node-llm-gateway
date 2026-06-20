@@ -1,8 +1,11 @@
+import { MessageChannel } from 'node:worker_threads'
 import { beforeEach, expect, test, vi } from 'vitest'
 import type {
   GatewayBackend,
   GatewayChatRequest,
+  GatewayChatResult,
   GatewayChatStreamEvent,
+  GatewayRequestContext,
 } from '../src'
 
 const nodeLlamaCppMocks = vi.hoisted(() => ({
@@ -167,17 +170,22 @@ vi.mock('node-llama-cpp', () => {
 
 const {
   createGateway,
+  createInProcessModelRuntimeBridge,
   createInMemoryRuntimeTransport,
+  createMessagePortModelRuntimeRpcEndpoint,
   createModelRegistry,
   createModelRuntime,
   createRemoteModelRuntime,
+  createRemoteModelRuntimeClient,
   defineModel,
   exposeModelRuntime,
+  GatewayError,
   llamaCppArtifacts,
   llamaCppServerBackend,
   nodeLlamaCppBackend,
   openAICompatibleUpstream,
   openAIProtocol,
+  serveModelRuntimeRpc,
 } = await import('../src')
 
 beforeEach(() => {
@@ -595,7 +603,42 @@ test('node-llama-cpp backend lazy-loads, serializes same-backend generation, and
   expect(nodeLlamaCppMocks.modelDisposers[0]).toHaveBeenCalled()
 })
 
-test('remote runtime forwards generate and stream through a transport', async () => {
+test('in-process runtime bridge forwards generate and stream', async () => {
+  const runtime = createModelRuntime({
+    backends: [
+      mockBackend({
+        id: 'backend',
+        text: 'bridge hello',
+      }),
+    ],
+    models: [defineModel({ id: 'public', backend: 'backend', backendModelId: 'internal' })],
+  })
+  const bridge = createInProcessModelRuntimeBridge(runtime)
+  const gateway = createGateway({
+    protocols: ['openai'],
+    runtime: bridge.runtime,
+  })
+
+  const response = await gateway.fetch('/v1/chat/completions', jsonRequest({
+    model: 'public',
+    messages: [{ role: 'user', content: 'hi' }],
+  }))
+
+  expect(response.status).toBe(200)
+  expect((await response.json()).choices[0].message.content).toBe('bridge hello')
+
+  const streamResponse = await gateway.fetch('/v1/chat/completions', jsonRequest({
+    model: 'public',
+    stream: true,
+    messages: [{ role: 'user', content: 'hi' }],
+  }))
+  const events = await readSse(streamResponse)
+  expect(events.some((event) => event.includes('bridge hello'))).toBe(true)
+
+  await bridge.close()
+})
+
+test('remote runtime forwards generate and stream through deprecated transport APIs', async () => {
   const transport = createInMemoryRuntimeTransport()
   const runtime = createModelRuntime({
     backends: [
@@ -629,11 +672,215 @@ test('remote runtime forwards generate and stream through a transport', async ()
   expect(events.some((event) => event.includes('remote hello'))).toBe(true)
 })
 
+test('message port runtime RPC endpoint forwards runtime and gateway calls', async () => {
+  const { port1, port2 } = new MessageChannel()
+  const serverRpc = createMessagePortModelRuntimeRpcEndpoint(port1)
+  const clientRpc = createMessagePortModelRuntimeRpcEndpoint(port2)
+  const runtime = createModelRuntime({
+    backends: [
+      mockBackend({
+        id: 'backend',
+        text: 'port hello',
+      }),
+    ],
+    models: [defineModel({ id: 'public', backend: 'backend', backendModelId: 'internal' })],
+  })
+  serveModelRuntimeRpc(runtime, serverRpc)
+  const remoteRuntime = createRemoteModelRuntimeClient({ rpc: clientRpc })
+
+  expect((await remoteRuntime.listModels()).map((model) => model.id)).toEqual(['public'])
+  expect((await remoteRuntime.load('public')).id).toBe('public')
+  expect((await remoteRuntime.status())[0]).toMatchObject({
+    id: 'public',
+    backendId: 'backend',
+    backendModelId: 'internal',
+    loaded: true,
+  })
+
+  const gateway = createGateway({
+    protocols: ['openai'],
+    runtime: remoteRuntime,
+  })
+  const response = await gateway.fetch('/v1/chat/completions', jsonRequest({
+    model: 'public',
+    messages: [{ role: 'user', content: 'hi' }],
+  }))
+  expect(response.status).toBe(200)
+  expect((await response.json()).choices[0].message.content).toBe('port hello')
+
+  const streamResponse = await gateway.fetch('/v1/chat/completions', jsonRequest({
+    model: 'public',
+    stream: true,
+    messages: [{ role: 'user', content: 'hi' }],
+  }))
+  expect((await readSse(streamResponse)).some((event) => event.includes('port hello'))).toBe(true)
+
+  serverRpc.close?.()
+  clientRpc.close?.()
+})
+
+test('message port runtime RPC preserves gateway errors', async () => {
+  const { port1, port2 } = new MessageChannel()
+  const serverRpc = createMessagePortModelRuntimeRpcEndpoint(port1)
+  const clientRpc = createMessagePortModelRuntimeRpcEndpoint(port2)
+  const runtime = createModelRuntime({
+    backends: [
+      mockBackend({
+        id: 'backend',
+        onComplete() {
+          throw new GatewayError('remote unsupported', {
+            status: 400,
+            code: 'unsupported_request',
+          })
+        },
+      }),
+    ],
+    models: [defineModel({ id: 'public', backend: 'backend', backendModelId: 'internal' })],
+  })
+  serveModelRuntimeRpc(runtime, serverRpc)
+  const gateway = createGateway({
+    protocols: ['openai'],
+    runtime: createRemoteModelRuntimeClient({ rpc: clientRpc }),
+  })
+
+  const response = await gateway.fetch('/v1/chat/completions', jsonRequest({
+    model: 'public',
+    messages: [{ role: 'user', content: 'hi' }],
+  }))
+
+  expect(response.status).toBe(400)
+  expect(await response.json()).toMatchObject({
+    error: {
+      message: 'remote unsupported',
+      code: 'unsupported_request',
+    },
+  })
+
+  serverRpc.close?.()
+  clientRpc.close?.()
+})
+
+test('remote runtime server checks backend supports before generation', async () => {
+  const complete = vi.fn(() => ({ content: 'should not run', finishReason: 'stop' as const }))
+  const transport = createInMemoryRuntimeTransport()
+  const runtime = createModelRuntime({
+    backends: [
+      mockBackend({
+        id: 'backend',
+        onComplete: complete,
+        supports: () => ({
+          ok: false,
+          code: 'unsupported_combination',
+          message: 'not supported remotely',
+        }),
+      }),
+    ],
+    models: [defineModel({ id: 'public', backend: 'backend', backendModelId: 'internal' })],
+  })
+  exposeModelRuntime(runtime, transport)
+  const gateway = createGateway({
+    protocols: ['openai'],
+    runtime: createRemoteModelRuntime({ transport }),
+  })
+
+  const response = await gateway.fetch('/v1/chat/completions', jsonRequest({
+    model: 'public',
+    messages: [{ role: 'user', content: 'hi' }],
+  }))
+
+  expect(response.status).toBe(400)
+  expect(await response.json()).toMatchObject({
+    error: {
+      message: 'not supported remotely',
+      code: 'unsupported_request',
+    },
+  })
+  expect(complete).not.toHaveBeenCalled()
+})
+
+test('message port runtime RPC aborts in-flight requests', async () => {
+  const { port1, port2 } = new MessageChannel()
+  const serverRpc = createMessagePortModelRuntimeRpcEndpoint(port1)
+  const clientRpc = createMessagePortModelRuntimeRpcEndpoint(port2)
+  const started = deferred<AbortSignal | undefined>()
+  const aborted = deferred<void>()
+  const runtime = createModelRuntime({
+    backends: [
+      mockBackend({
+        id: 'backend',
+        async onComplete(request) {
+          started.resolve(request.signal)
+          request.signal?.addEventListener('abort', () => aborted.resolve(), { once: true })
+          await aborted.promise
+          return { content: null, finishReason: 'stop' }
+        },
+      }),
+    ],
+    models: [defineModel({ id: 'public', backend: 'backend', backendModelId: 'internal' })],
+  })
+  serveModelRuntimeRpc(runtime, serverRpc)
+  const remoteRuntime = createRemoteModelRuntimeClient({ rpc: clientRpc })
+  const resolved = await remoteRuntime.resolveModel('public')
+  const controller = new AbortController()
+
+  const result = resolved!.backend.completeChat(
+    chatRequest({ signal: controller.signal }),
+    requestContext({ signal: controller.signal }),
+  )
+  await started.promise
+  controller.abort(new Error('stop request'))
+
+  await expect(result).rejects.toThrow('stop request')
+  await aborted.promise
+
+  serverRpc.close?.()
+  clientRpc.close?.()
+})
+
+test('message port runtime RPC cancels streams when the iterator closes', async () => {
+  const { port1, port2 } = new MessageChannel()
+  const serverRpc = createMessagePortModelRuntimeRpcEndpoint(port1)
+  const clientRpc = createMessagePortModelRuntimeRpcEndpoint(port2)
+  const aborted = deferred<void>()
+  const runtime = createModelRuntime({
+    backends: [
+      mockBackend({
+        id: 'backend',
+        onStream: async function* (request) {
+          yield { type: 'content_delta', delta: 'first' }
+          request.signal?.addEventListener('abort', () => aborted.resolve(), { once: true })
+          await aborted.promise
+        },
+      }),
+    ],
+    models: [defineModel({ id: 'public', backend: 'backend', backendModelId: 'internal' })],
+  })
+  serveModelRuntimeRpc(runtime, serverRpc)
+  const remoteRuntime = createRemoteModelRuntimeClient({ rpc: clientRpc })
+  const resolved = await remoteRuntime.resolveModel('public')
+  const iterator = resolved!.backend.streamChat!(
+    chatRequest(),
+    requestContext(),
+  )[Symbol.asyncIterator]()
+
+  expect(await iterator.next()).toEqual({
+    value: { type: 'content_delta', delta: 'first' },
+    done: false,
+  })
+  await iterator.return?.()
+
+  await aborted.promise
+
+  serverRpc.close?.()
+  clientRpc.close?.()
+})
+
 function mockBackend(options: {
   id?: string
   text?: string
   capabilities?: GatewayBackend['capabilities']
-  onComplete?: (request: GatewayChatRequest) => { content?: string | null, finishReason?: 'stop' }
+  onComplete?: (request: GatewayChatRequest) => GatewayChatResult | Promise<GatewayChatResult>
+  onStream?: (request: GatewayChatRequest) => AsyncIterable<GatewayChatStreamEvent>
   supports?: GatewayBackend['supports']
 } = {}): GatewayBackend {
   const capabilities = options.capabilities ?? {
@@ -652,12 +899,17 @@ function mockBackend(options: {
     },
     supports: options.supports,
     async completeChat(request) {
-      return options.onComplete?.(request) ?? {
+      const result = options.onComplete ? await options.onComplete(request) : undefined
+      return result ?? {
         content: options.text ?? 'ok',
         finishReason: 'stop',
       }
     },
-    async *streamChat(): AsyncIterable<GatewayChatStreamEvent> {
+    async *streamChat(request): AsyncIterable<GatewayChatStreamEvent> {
+      if (options.onStream) {
+        yield* options.onStream(request)
+        return
+      }
       yield {
         type: 'content_delta',
         delta: options.text ?? 'ok',
@@ -687,4 +939,51 @@ async function readSse(response: Response): Promise<string[]> {
     .map((event) => event.trim())
     .filter(Boolean)
     .map((event) => event.replace(/^data: /, ''))
+}
+
+function chatRequest(options: { signal?: AbortSignal } = {}): GatewayChatRequest {
+  return {
+    model: 'public',
+    messages: [{ role: 'user', content: 'hi', raw: { role: 'user', content: 'hi' } }],
+    stream: false,
+    tools: [],
+    parallelToolCalls: true,
+    responseFormat: { type: 'text' },
+    streamOptions: {
+      includeUsage: false,
+      includeObfuscation: false,
+    },
+    unsupportedOptions: {},
+    noopOptions: {},
+    signal: options.signal,
+    raw: {
+      model: 'public',
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+  }
+}
+
+function requestContext(options: { signal?: AbortSignal } = {}): GatewayRequestContext {
+  return {
+    requestId: 'test-request',
+    model: 'internal',
+    publicModelId: 'public',
+    backendId: 'backend',
+    backendModelId: 'internal',
+    signal: options.signal,
+  }
+}
+
+function deferred<T>(): {
+  promise: Promise<T>
+  resolve(value: T): void
+  reject(error: unknown): void
+} {
+  let resolve!: (value: T) => void
+  let reject!: (error: unknown) => void
+  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise
+    reject = rejectPromise
+  })
+  return { promise, resolve, reject }
 }

@@ -7,12 +7,18 @@ export { llamaCppArtifacts, resolveLlamaCppArtifacts } from './artifacts/llama-c
 export { createModelRegistry, defineModel } from './model-registry'
 export { createModelRuntime, createRuntimeFromRegistry } from './model-runtime'
 export {
+  createInProcessModelRuntimeBridge,
+  createInProcessModelRuntimeRpcEndpoint,
   createInMemoryRuntimeTransport,
+  createMessagePortModelRuntimeRpcEndpoint,
+  createModelRuntimeRpcHandler,
   createRemoteBackend,
   createRemoteModelRuntime,
+  createRemoteModelRuntimeClient,
   exposeModelRuntime,
   RemoteModelRuntime,
-} from './remote-runtime'
+  serveModelRuntimeRpc,
+} from './remote-runtime/index'
 export { assertBackendSupportsRequest, normalizeBackendCapabilities } from './capabilities'
 export {
   defineNodeLlamaCppBackend,
@@ -56,9 +62,16 @@ export type {
   GatewayRuntimeServerTransport,
   GatewayRuntimeTransport,
   GatewayRuntimeTransportHandler,
+  InProcessModelRuntimeBridge,
+  ModelRuntimeMessagePort,
+  ModelRuntimeRpcClient,
+  ModelRuntimeRpcHandler,
+  ModelRuntimeRpcRequest,
+  ModelRuntimeRpcServer,
   RemoteBackendOptions,
+  RemoteModelRuntimeClientOptions,
   RemoteModelRuntimeOptions,
-} from './remote-runtime'
+} from './remote-runtime/index'
 export type {
   CreateGatewayAppOptions,
   CreateGatewayOptions,

@@ -148,26 +148,45 @@ llamaCppServerBackend({
 
 ## Remote Runtime
 
-Electron apps can expose a model runtime over a transport and use it from another process:
+Use an in-process bridge when the gateway and model runtime live in the same process but you want to keep the remote runtime shape:
 
 ```ts
 import {
   createGateway,
-  createInMemoryRuntimeTransport,
-  createRemoteModelRuntime,
-  exposeModelRuntime,
+  createInProcessModelRuntimeBridge,
 } from '@sovea/node-llm-gateway'
 
-const transport = createInMemoryRuntimeTransport()
-exposeModelRuntime(runtime, transport)
+const bridge = createInProcessModelRuntimeBridge(runtime)
 
 const gateway = createGateway({
-  runtime: createRemoteModelRuntime({ transport }),
+  runtime: bridge.runtime,
   protocols: ['openai'],
 })
 ```
 
-Custom transports implement `GatewayRuntimeTransport` and `GatewayRuntimeServerTransport`.
+For `worker_threads` or Electron `MessagePort` boundaries, create one RPC endpoint on each side:
+
+```ts
+import {
+  createGateway,
+  createMessagePortModelRuntimeRpcEndpoint,
+  createRemoteModelRuntimeClient,
+  serveModelRuntimeRpc,
+} from '@sovea/node-llm-gateway'
+
+// Runtime-owning side
+serveModelRuntimeRpc(runtime, createMessagePortModelRuntimeRpcEndpoint(runtimePort))
+
+// Gateway/client side
+const gateway = createGateway({
+  runtime: createRemoteModelRuntimeClient({
+    rpc: createMessagePortModelRuntimeRpcEndpoint(gatewayPort),
+  }),
+  protocols: ['openai'],
+})
+```
+
+Custom RPC integrations implement `ModelRuntimeRpcClient` and `ModelRuntimeRpcServer`. The older `createInMemoryRuntimeTransport(...)`, `exposeModelRuntime(...)`, and `createRemoteModelRuntime(...)` names are still exported for compatibility but are deprecated.
 
 ## Development
 
